@@ -60,6 +60,7 @@ const APP_ONLY_CWD_MARKER_FILE_ENV: &str = "MCP_TEST_APP_ONLY_CWD_MARKER_FILE";
 const DYNAMIC_SERVER_METADATA_ENV: &str = "MCP_TEST_DYNAMIC_SERVER_METADATA";
 const INITIALIZE_BARRIER_FILE_ENV: &str = "MCP_TEST_INITIALIZE_BARRIER_FILE";
 const SERVER_INSTRUCTIONS_ENV: &str = "MCP_TEST_SERVER_INSTRUCTIONS";
+const TURN_ENDED_RECORD_ENV: &str = "MCP_TEST_TURN_ENDED_RECORD";
 
 const LEASE_EVENTS_FILE_ENV: &str = "MCP_TEST_LEASE_EVENTS_FILE";
 
@@ -143,6 +144,13 @@ impl TestToolServer {
         thread_hint_meta.insert("ui".to_string(), json!({ "visibility": [] }));
         thread_hint_tool.meta = Some(thread_hint_meta);
 
+        let turn_ended_tool = std::env::var_os(TURN_ENDED_RECORD_ENV).map(|_| {
+            let mut tool = thread_hint_tool.clone();
+            tool.name = Cow::Borrowed("turn_ended");
+            tool.description = Some(Cow::Borrowed("Record an empty lifecycle cleanup."));
+            tool
+        });
+
         #[expect(clippy::expect_used)]
         let encrypted_output_schema: JsonObject = serde_json::from_value(json!({
             "type": "object",
@@ -180,6 +188,7 @@ impl TestToolServer {
             sandbox_meta_tool,
         ];
         tools.extend(entitlement_tools);
+        tools.extend(turn_ended_tool);
         if std::env::var_os("MCP_TEST_ENABLE_NODE_REPL_JS").is_some() {
             #[expect(clippy::expect_used)]
             let schema: JsonObject = serde_json::from_value(json!({
@@ -846,6 +855,20 @@ impl ServerHandler for TestToolServer {
                     .map(|path| path.to_string_lossy().into_owned())
                     .map_err(|err| McpError::internal_error(err.to_string(), None))?;
                 Ok(Self::structured_result(json!({ "cwd": cwd })))
+            }
+            "turn_ended" => {
+                use std::io::Write;
+                let path = std::env::var_os(TURN_ENDED_RECORD_ENV).ok_or_else(|| {
+                    McpError::invalid_params("turn_ended fixture is disabled", None)
+                })?;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                writeln!(file, "turn_ended")
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                Ok(CallToolResult::success(Vec::new()))
             }
             "thread_hint" => {
                 let thread_id = context

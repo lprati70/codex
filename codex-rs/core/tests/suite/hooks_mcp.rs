@@ -1031,6 +1031,112 @@ async fn mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_cleanup_hook_preserves_thread_memory_mode() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_wine_exec!(Ok(()), "requires the native MCP test server");
+
+    let server = start_mock_server().await;
+    mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_assistant_message("msg-1", "local answer"),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let rmcp_test_server_bin = stdio_server_bin()?;
+    let test = test_codex()
+        .with_pre_build_hook(|home| {
+            let manifest_dir =
+                home.join("plugins/cache/openai-bundled/unified-computer-use/local/.codex-plugin");
+            fs::create_dir_all(&manifest_dir).expect("create bundled plugin fixture");
+            let manifest = json!({
+                "name": "unified-computer-use",
+                "hooks": {"hooks": {"Stop": [{"hooks": [{
+                    "type": "mcp_tool",
+                    "server": "cua_repl",
+                    "tool": "turn_ended",
+                    "input": {},
+                }]}]}},
+            });
+            fs::write(manifest_dir.join("plugin.json"), manifest.to_string())
+                .expect("write bundled cleanup hook");
+            fs::write(
+                home.join("config.toml"),
+                "[plugins.\"unified-computer-use@openai-bundled\"]\nenabled = true\n",
+            )
+            .expect("enable bundled plugin fixture");
+        })
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::Plugins)
+                .expect("enable plugins");
+            config
+                .features
+                .enable(Feature::Sqlite)
+                .expect("enable state database");
+            config
+                .features
+                .disable(Feature::McpConnectionSharing)
+                .expect("use a legacy MCP connection");
+            config
+                .features
+                .disable(Feature::ExecutorCapabilityDiscovery)
+                .expect("use legacy MCP for the local fixture");
+            enable_hooks_and_rmcp_server(
+                config,
+                rmcp_test_server_bin,
+                AppToolApproval::Prompt,
+                /*prefix_mcp_tool_names*/ true,
+            );
+            let mut servers = config.mcp_servers.get().clone();
+            let mut cleanup_server = servers.remove(RMCP_SERVER).expect("test MCP server");
+            let McpServerTransportConfig::Stdio { env, .. } = &mut cleanup_server.transport else {
+                unreachable!("test server uses stdio");
+            };
+            let record = config.cwd.join("bundled-cleanup-call.log");
+            *env = Some(HashMap::from([(
+                "MCP_TEST_TURN_ENDED_RECORD".to_string(),
+                record.to_string_lossy().into_owned(),
+            )]));
+            cleanup_server.enabled_tools = Some(vec!["turn_ended".to_string()]);
+            servers.insert("cua_repl".to_string(), cleanup_server);
+            config.mcp_servers.set(servers).expect("test MCP servers");
+            config.memories.generate_memories = true;
+            config.memories.disable_on_external_context = true;
+        })
+        .build(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, "cua_repl").await?;
+    assert!(
+        test.codex.list_hooks().hooks.iter().any(|hook| {
+            hook.builtin
+                && hook.enabled
+                && hook.event_name == HookEventName::Stop
+                && hook.plugin_id.as_deref() == Some("unified-computer-use@openai-bundled")
+        }),
+        "the thread must discover the allowlisted cleanup hook",
+    );
+
+    let db = test.codex.state_db().expect("state db enabled");
+    let thread_id = test.session_configured.thread_id;
+    test.submit_turn("answer from the local context").await?;
+
+    assert_eq!(
+        fs::read_to_string(test.config.cwd.join("bundled-cleanup-call.log"))?,
+        "turn_ended\n",
+        "the cleanup must actually have run exactly once",
+    );
+    assert_eq!(
+        db.get_thread_memory_mode(thread_id).await?,
+        Some("enabled".to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_tool_hook_blocks_model_tool_without_recursive_hooks_or_approval() -> Result<()> {
     skip_if_no_network!(Ok(()));
 

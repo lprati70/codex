@@ -130,7 +130,7 @@ mod guardian_subagent_authorization;
 mod hooks;
 #[cfg(not(target_os = "windows"))]
 mod hooks_executor;
-#[cfg(not(target_os = "windows"))]
+// This fork verification branch explicitly includes these hooks tests on Windows.
 mod hooks_mcp;
 mod hooks_plugin_policy_refresh;
 mod image_rollout;

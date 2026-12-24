@@ -1026,6 +1026,7 @@ async fn mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured() -> Re
         db.get_thread_memory_mode(thread_id).await?,
         Some("polluted".to_string())
     );
+    eprintln!("verified_external_context_memory_mode=polluted");
 
     Ok(())
 }
@@ -1133,6 +1134,7 @@ async fn bundled_cleanup_hook_preserves_thread_memory_mode() -> Result<()> {
         db.get_thread_memory_mode(thread_id).await?,
         Some("enabled".to_string())
     );
+    eprintln!("verified_bundled_cleanup_calls=1 memory_mode=enabled");
     Ok(())
 }
 

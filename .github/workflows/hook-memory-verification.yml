@@ -1,0 +1,59 @@
+name: Hook memory filter verification
+
+on:
+  push:
+    branches:
+      - verify/bundled-cleanup-memory-filter
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-regression:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "16777216"
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: codex-rs
+    steps:
+      - name: Enable long paths for this isolated runner
+        working-directory: .
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Set short Cargo target directory
+        run: |
+          $targetDir = Join-Path $env:RUNNER_TEMP 'ct'
+          "CARGO_TARGET_DIR=$targetDir" >> $env:GITHUB_ENV
+          rustc --version
+          cargo --version
+      - name: Check changed Rust files
+        run: rustfmt --edition 2024 --check core/src/hook_runtime.rs core/tests/suite/hooks_mcp.rs rmcp-client/src/bin/test_stdio_server.rs
+      - name: Run actual codex-core hook runtime unit tests
+        run: cargo test --locked -p codex-core --lib hook_runtime::tests -- --nocapture
+      - name: Compile the isolated MCP fixture
+        run: cargo build --locked -p codex-rmcp-client --bin test_stdio_server
+      - name: Verify ordinary new thread stays enabled after bundled cleanup
+        run: cargo test --locked -p codex-core --test all suite::hooks_mcp::bundled_cleanup_hook_preserves_thread_memory_mode -- --exact --nocapture
+      - name: Verify genuine external MCP context still pollutes thread memory
+        run: cargo test --locked -p codex-core --test all suite::hooks_mcp::mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured -- --exact --nocapture

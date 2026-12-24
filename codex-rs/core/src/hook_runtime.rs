@@ -982,19 +982,41 @@ async fn emit_hook_started_events(
     }
 }
 
+fn hook_run_may_include_external_context(run: &HookRunSummary) -> bool {
+    if run.handler_type != HookHandlerType::McpTool
+        || !matches!(
+            run.status,
+            HookRunStatus::Completed | HookRunStatus::Blocked | HookRunStatus::Stopped
+        )
+    {
+        return false;
+    }
+
+    // Discovery admits bundled lifecycle cleanup hooks through its existing allowlist.
+    // Their successful, empty completion is housekeeping, including a skipped dormant
+    // REPL cleanup. Other builtin hooks (such as app-backed SessionStart hooks),
+    // ordinary MCP hooks, and cleanup hooks with output or control effects remain
+    // subject to the external-context filter.
+    let completed_bundled_cleanup = run.builtin
+        && run.source == HookSource::Plugin
+        && matches!(
+            run.event_name,
+            HookEventName::Stop | HookEventName::Interrupt | HookEventName::SubagentStop
+        )
+        && run.status == HookRunStatus::Completed
+        && run.entries.is_empty();
+    !completed_bundled_cleanup
+}
+
 pub(crate) async fn emit_hook_completed_events(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     completed_events: Vec<HookCompletedEvent>,
 ) {
     if turn_context.config.memories.disable_on_external_context
-        && completed_events.iter().any(|completed| {
-            completed.run.handler_type == HookHandlerType::McpTool
-                && matches!(
-                    completed.run.status,
-                    HookRunStatus::Completed | HookRunStatus::Blocked | HookRunStatus::Stopped
-                )
-        })
+        && completed_events
+            .iter()
+            .any(|completed| hook_run_may_include_external_context(&completed.run))
     {
         state_db::mark_thread_memory_mode_polluted(
             sess.services.state_db.as_deref(),
@@ -1214,6 +1236,8 @@ mod tests {
     use codex_protocol::protocol::HookEventName;
     use codex_protocol::protocol::HookExecutionMode;
     use codex_protocol::protocol::HookHandlerType;
+    use codex_protocol::protocol::HookOutputEntry;
+    use codex_protocol::protocol::HookOutputEntryKind;
     use codex_protocol::protocol::HookRunStatus;
     use codex_protocol::protocol::HookScope;
     use codex_protocol::protocol::HookSource;
@@ -1228,6 +1252,7 @@ mod tests {
     use super::emit_hook_completed_events;
     use super::emit_hook_started_events;
     use super::hook_run_analytics_payload;
+    use super::hook_run_may_include_external_context;
     use super::hook_run_metric_tags;
     use crate::session::tests::make_session_and_context;
     use crate::session::tests::make_session_and_context_with_rx;
@@ -1464,6 +1489,79 @@ mod tests {
                 ("execution_mode", "async"),
             ]
         );
+    }
+
+    #[test]
+    fn completed_bundled_cleanup_without_output_does_not_pollute_memory() {
+        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
+        run.handler_type = HookHandlerType::McpTool;
+        run.builtin = true;
+
+        for event_name in [
+            HookEventName::Stop,
+            HookEventName::Interrupt,
+            HookEventName::SubagentStop,
+        ] {
+            run.event_name = event_name;
+            assert!(
+                !hook_run_may_include_external_context(&run),
+                "{event_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_mcp_hooks_and_other_builtin_hooks_pollute_memory() {
+        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
+        run.handler_type = HookHandlerType::McpTool;
+        assert!(hook_run_may_include_external_context(&run));
+
+        run.builtin = true;
+        run.event_name = HookEventName::SessionStart;
+        assert!(hook_run_may_include_external_context(&run));
+
+        run.event_name = HookEventName::Stop;
+        run.source = HookSource::User;
+        assert!(hook_run_may_include_external_context(&run));
+    }
+
+    #[test]
+    fn bundled_cleanup_with_output_or_control_effects_pollutes_memory() {
+        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
+        run.handler_type = HookHandlerType::McpTool;
+        run.builtin = true;
+
+        for kind in [
+            HookOutputEntryKind::Context,
+            HookOutputEntryKind::Feedback,
+            HookOutputEntryKind::Stop,
+            HookOutputEntryKind::Warning,
+            HookOutputEntryKind::Error,
+        ] {
+            run.entries = vec![HookOutputEntry {
+                kind,
+                text: "hook output".to_string(),
+            }];
+            assert!(hook_run_may_include_external_context(&run), "{kind:?}");
+        }
+
+        run.entries.clear();
+        for status in [HookRunStatus::Blocked, HookRunStatus::Stopped] {
+            run.status = status;
+            assert!(hook_run_may_include_external_context(&run), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn failed_running_and_non_mcp_hooks_keep_their_previous_classification() {
+        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::User);
+        assert!(!hook_run_may_include_external_context(&run));
+
+        run.handler_type = HookHandlerType::McpTool;
+        for status in [HookRunStatus::Failed, HookRunStatus::Running] {
+            run.status = status;
+            assert!(!hook_run_may_include_external_context(&run), "{status:?}");
+        }
     }
 
     fn sample_hook_run(status: HookRunStatus, source: HookSource) -> HookRunSummary {

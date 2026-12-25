@@ -1,0 +1,359 @@
+diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/hooks_mcp.rs
+--- a/codex-rs/core/tests/suite/hooks_mcp.rs
++++ b/codex-rs/core/tests/suite/hooks_mcp.rs
+@@ -1026,11 +1026,123 @@
+         db.get_thread_memory_mode(thread_id).await?,
+         Some("polluted".to_string())
+     );
++    eprintln!("verified_external_context_memory_mode=polluted");
+ 
+     Ok(())
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn bundled_cleanup_hook_preserves_thread_memory_mode() -> Result<()> {
++    skip_if_no_network!(Ok(()));
++    skip_if_wine_exec!(Ok(()), "requires the native MCP test server");
++
++    let server = start_mock_server().await;
++    mount_sse_once(
++        &server,
++        sse(vec![
++            ev_response_created("resp-1"),
++            ev_assistant_message("msg-1", "local answer"),
++            ev_completed("resp-1"),
++        ]),
++    )
++    .await;
++    let rmcp_test_server_bin = stdio_server_bin()?;
++    let test = test_codex()
++        .with_pre_build_hook(|home| {
++            let manifest_dir =
++                home.join("plugins/cache/openai-bundled/unified-computer-use/local/.codex-plugin");
++            fs::create_dir_all(&manifest_dir).expect("create bundled plugin fixture");
++            let manifest = json!({
++                "name": "unified-computer-use",
++                "hooks": {"hooks": {"Stop": [{"hooks": [{
++                    "type": "mcp_tool",
++                    "server": "cua_repl",
++                    "tool": "turn_ended",
++                    "input": {},
++                }]}]}},
++            });
++            fs::write(manifest_dir.join("plugin.json"), manifest.to_string())
++                .expect("write bundled cleanup hook");
++            fs::write(
++                home.join("config.toml"),
++                "[plugins.\"unified-computer-use@openai-bundled\"]\nenabled = true\n",
++            )
++            .expect("enable bundled plugin fixture");
++        })
++        .with_config(move |config| {
++            config
++                .features
++                .enable(Feature::Plugins)
++                .expect("enable plugins");
++            config
++                .features
++                .enable(Feature::Sqlite)
++                .expect("enable state database");
++            config
++                .features
++                .disable(Feature::McpConnectionSharing)
++                .expect("use a legacy MCP connection");
++            config
++                .features
++                .disable(Feature::ExecutorCapabilityDiscovery)
++                .expect("use legacy MCP for the local fixture");
++            config
++                .features
++                .enable(Feature::CodexHooks)
++                .expect("enable hooks");
++            insert_rmcp_test_server(
++                config,
++                rmcp_test_server_bin,
++                AppToolApproval::Prompt,
++                codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
++            );
++            let mut servers = config.mcp_servers.get().clone();
++            let mut cleanup_server = servers.remove(RMCP_SERVER).expect("test MCP server");
++            let McpServerTransportConfig::Stdio { env, .. } = &mut cleanup_server.transport else {
++                unreachable!("test server uses stdio");
++            };
++            let record = config.cwd.join("bundled-cleanup-call.log");
++            *env = Some(HashMap::from([(
++                "MCP_TEST_TURN_ENDED_RECORD".to_string(),
++                record.to_string_lossy().into_owned(),
++            )]));
++            cleanup_server.enabled_tools = Some(vec!["turn_ended".to_string()]);
++            servers.insert("cua_repl".to_string(), cleanup_server);
++            config.mcp_servers.set(servers).expect("test MCP servers");
++            config.memories.generate_memories = true;
++            config.memories.disable_on_external_context = true;
++        })
++        .build(&server)
++        .await?;
++    wait_for_mcp_server(&test.codex, "cua_repl").await?;
++    assert!(
++        test.codex.list_hooks().hooks.iter().any(|hook| {
++            hook.builtin
++                && hook.enabled
++                && hook.event_name == HookEventName::Stop
++                && hook.plugin_id.as_deref() == Some("unified-computer-use@openai-bundled")
++        }),
++        "the thread must discover the allowlisted cleanup hook",
++    );
++
++    let db = test.codex.state_db().expect("state db enabled");
++    let thread_id = test.session_configured.thread_id;
++    test.submit_turn("answer from the local context").await?;
++
++    assert_eq!(
++        fs::read_to_string(test.config.cwd.join("bundled-cleanup-call.log"))?,
++        "turn_ended\n",
++        "the cleanup must actually have run exactly once",
++    );
++    assert_eq!(
++        db.get_thread_memory_mode(thread_id).await?,
++        Some("enabled".to_string())
++    );
++    eprintln!("verified_bundled_cleanup_calls=1 memory_mode=enabled");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn mcp_tool_hook_blocks_model_tool_without_recursive_hooks_or_approval() -> Result<()> {
+     skip_if_no_network!(Ok(()));
+ 
+@@ -1484,3 +1596,159 @@
+ 
+     Ok(())
+ }
++
++async fn run_four_cleanup_fixtures(mode: &'static str) -> Result<()> {
++    skip_if_no_network!(Ok(()));
++    skip_if_wine_exec!(Ok(()), "requires the native MCP test server");
++
++    let server = start_mock_server().await;
++    mount_sse_once(
++        &server,
++        sse(vec![
++            ev_response_created("resp-1"),
++            ev_assistant_message("msg-1", "local answer"),
++            ev_completed("resp-1"),
++        ]),
++    )
++    .await;
++    let rmcp_test_server_bin = stdio_server_bin()?;
++    let test = test_codex()
++        .with_pre_build_hook(move |home| {
++            let mut cfg = String::new();
++            for (name, server) in [
++                ("browser", "node_repl"), ("chrome", "node_repl"),
++                ("computer-use", "node_repl"), ("unified-computer-use", "cua_repl")
++            ] {
++                let dir = home.join(format!("plugins/cache/openai-bundled/{name}/local/.codex-plugin"));
++                fs::create_dir_all(&dir).expect("fixture directory");
++                let action = json!([{"hooks":[{"type":"mcp_tool","server":server,"tool":"turn_ended","input":{}}]}]);
++                let manifest = json!({"name":name, "hooks":{"hooks":{
++                    "Stop":action.clone(), "Interrupt":action.clone(), "SubagentStop":action
++                }}});
++                fs::write(dir.join("plugin.json"),manifest.to_string()).expect("fixture");
++                cfg.push_str(&format!("[plugins.\"{name}@openai-bundled\"]\nenabled = true\n"));
++            }
++            fs::write(home.join("config.toml"),cfg).expect("synthetic plugins");
++            if mode == "external" {
++                write_mcp_tool_hook(home,"UserPromptSubmit",None,RMCP_SERVER,
++                    r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"external synthetic MCP input"}}"#)
++                    .expect("external prompt hook");
++            }
++        })
++        .with_config(move |config| {
++            config
++                .features
++                .enable(Feature::Plugins)
++                .expect("enable plugins");
++            config
++                .features
++                .enable(Feature::Sqlite)
++                .expect("enable state database");
++            config
++                .features
++                .disable(Feature::McpConnectionSharing)
++                .expect("use a legacy MCP connection");
++            config
++                .features
++                .disable(Feature::ExecutorCapabilityDiscovery)
++                .expect("use legacy MCP for the local fixture");
++            config
++                .features
++                .enable(Feature::CodexHooks)
++                .expect("enable hooks");
++            insert_rmcp_test_server(
++                config,
++                rmcp_test_server_bin,
++                AppToolApproval::Prompt,
++                codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
++            );
++            let mut servers = config.mcp_servers.get().clone();
++            let prototype = servers.remove(RMCP_SERVER).expect("test server");
++            if mode == "external" {
++                trust_discovered_hooks(config);
++                servers.insert(RMCP_SERVER.to_string(),prototype.clone());
++            }
++            for name in ["node_repl","cua_repl"] {
++                let mut cleanup = prototype.clone();
++                let McpServerTransportConfig::Stdio { env, .. } = &mut cleanup.transport else { unreachable!() };
++                *env=Some(HashMap::from([
++                 ("MCP_TEST_TURN_ENDED_RECORD".to_string(),config.cwd.join(format!("{name}.log")).to_string_lossy().into_owned()),
++                 ("MCP_TEST_RAW_SHAPE".to_string(),if name=="cua_repl" {mode} else {"clean"}.to_string())
++                ]));
++                cleanup.enabled_tools = Some(vec!["turn_ended".to_string()]);
++                servers.insert(name.to_string(),cleanup);
++            }
++            config.mcp_servers.set(servers).expect("test MCP servers");
++            config.memories.generate_memories = true;
++            config.memories.disable_on_external_context = true;
++        })
++        .build(&server)
++        .await?;
++    for name in ["node_repl", "cua_repl"] {
++        wait_for_mcp_server(&test.codex, name).await?;
++    }
++    if mode == "external" {
++        wait_for_mcp_server(&test.codex, RMCP_SERVER).await?;
++    }
++    let list = test.codex.list_hooks();
++    for plugin in ["browser", "chrome", "computer-use", "unified-computer-use"] {
++        let id = format!("{plugin}@openai-bundled");
++        for event in [
++            HookEventName::Stop,
++            HookEventName::Interrupt,
++            HookEventName::SubagentStop,
++        ] {
++            assert_eq!(
++                list.hooks
++                    .iter()
++                    .filter(|h| h.builtin
++                        && h.enabled
++                        && h.event_name == event
++                        && h.plugin_id.as_deref() == Some(id.as_str()))
++                    .count(),
++                1,
++                "{plugin} {event:?}"
++            );
++        }
++    }
++    let db = test.codex.state_db().expect("SQLite");
++    let thread_id = test.session_configured.thread_id;
++    test.submit_turn("answer from the local context").await?;
++    for (name, count) in [("node_repl", 3), ("cua_repl", 1)] {
++        let recorded = fs::read_to_string(test.config.cwd.join(format!("{name}.log")))?;
++        assert_eq!(
++            recorded.lines().collect::<Vec<_>>(),
++            vec!["turn_ended"; count]
++        );
++    }
++    let expected = if mode == "clean" {
++        "enabled"
++    } else {
++        "polluted"
++    };
++    assert_eq!(
++        db.get_thread_memory_mode(thread_id).await?,
++        Some(expected.to_string())
++    );
++    eprintln!("synthetic_four mode={mode} hooks=12 calls=3+1 sqlite={expected}");
++    Ok(())
++}
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_clean() -> Result<()> {
++    run_four_cleanup_fixtures("clean").await
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_external() -> Result<()> {
++    run_four_cleanup_fixtures("external").await
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_structured() -> Result<()> {
++    run_four_cleanup_fixtures("structured").await
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_whitespace() -> Result<()> {
++    run_four_cleanup_fixtures("whitespace").await
++}
+diff --git a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs b/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
+--- a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
++++ b/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
+@@ -60,6 +60,7 @@
+ const DYNAMIC_SERVER_METADATA_ENV: &str = "MCP_TEST_DYNAMIC_SERVER_METADATA";
+ const INITIALIZE_BARRIER_FILE_ENV: &str = "MCP_TEST_INITIALIZE_BARRIER_FILE";
+ const SERVER_INSTRUCTIONS_ENV: &str = "MCP_TEST_SERVER_INSTRUCTIONS";
++const TURN_ENDED_RECORD_ENV: &str = "MCP_TEST_TURN_ENDED_RECORD";
+ 
+ const LEASE_EVENTS_FILE_ENV: &str = "MCP_TEST_LEASE_EVENTS_FILE";
+ 
+@@ -143,6 +144,13 @@
+         thread_hint_meta.insert("ui".to_string(), json!({ "visibility": [] }));
+         thread_hint_tool.meta = Some(thread_hint_meta);
+ 
++        let turn_ended_tool = std::env::var_os(TURN_ENDED_RECORD_ENV).map(|_| {
++            let mut tool = thread_hint_tool.clone();
++            tool.name = Cow::Borrowed("turn_ended");
++            tool.description = Some(Cow::Borrowed("Record an empty lifecycle cleanup."));
++            tool
++        });
++
+         #[expect(clippy::expect_used)]
+         let encrypted_output_schema: JsonObject = serde_json::from_value(json!({
+             "type": "object",
+@@ -180,6 +188,7 @@
+             sandbox_meta_tool,
+         ];
+         tools.extend(entitlement_tools);
++        tools.extend(turn_ended_tool);
+         if std::env::var_os("MCP_TEST_ENABLE_NODE_REPL_JS").is_some() {
+             #[expect(clippy::expect_used)]
+             let schema: JsonObject = serde_json::from_value(json!({
+@@ -847,6 +856,26 @@
+                     .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+                 Ok(Self::structured_result(json!({ "cwd": cwd })))
+             }
++            "turn_ended" => {
++                use std::io::Write;
++                let path = std::env::var_os(TURN_ENDED_RECORD_ENV).ok_or_else(|| {
++                    McpError::invalid_params("turn_ended fixture is disabled", None)
++                })?;
++                let mut file = std::fs::OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(path)
++                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
++                writeln!(file, "turn_ended")
++                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
++                let mut result=CallToolResult::success(Vec::new());
++                match std::env::var("MCP_TEST_RAW_SHAPE").as_deref() {
++                    Ok("structured") => result.structured_content=Some(serde_json::json!({"synthetic":true})),
++                    Ok("whitespace") => result=CallToolResult::success(vec![rmcp::model::ContentBlock::text("   ".to_string())]),
++                    _ => {}
++                }
++                Ok(result)
++            }
+             "thread_hint" => {
+                 let thread_id = context
+                     .meta
+diff --git a/codex-rs/core/tests/suite/mod.rs b/codex-rs/core/tests/suite/mod.rs
+--- a/codex-rs/core/tests/suite/mod.rs
++++ b/codex-rs/core/tests/suite/mod.rs
+@@ -131,7 +131,7 @@
+ mod hooks;
+ #[cfg(not(target_os = "windows"))]
+ mod hooks_executor;
+-#[cfg(not(target_os = "windows"))]
++// Include this suite only in the isolated verification job.
+ mod hooks_mcp;
+ mod hooks_plugin_policy_refresh;
+ mod image_rollout;

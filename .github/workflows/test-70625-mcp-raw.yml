@@ -1,0 +1,152 @@
+name: Windows x64 MCP transport and SQLite fixtures for 70625
+on:
+  push:
+    branches: ['verify/windows-70625-mcp-raw']
+    paths: ['.github/workflows/test-70625-mcp-raw.yml']
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    if: github.repository == 'lprati70/codex'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_COMMIT: 60f833706f78dd3b923817d27484e6c6b1d79684
+      HOOK_BLOB: 1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      EXPECTED_TREE: 68b1fd0294522e13cfaf40c14ff756bb9a4c51ca
+      PATCH_HASH: b487730e9f068111f16774b0b916910564228bb2426683aea533b3b130e58392
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      RUST_MIN_STACK: '16777216'
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    steps:
+      - name: Support long paths on the temporary runner
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the production source
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong workflow revision' }
+          if ((git rev-parse 'HEAD:codex-rs') -ne '2e4e0f0cbcbc30105fc0efd393f8b8940682202c') { throw 'Wrong base source' }
+          $patch = 'verification/70625-raw.patch'
+          if ((Get-FileHash -LiteralPath $patch).Hash -ne $env:PATCH_HASH) { throw 'Wrong patch' }
+          git apply --index --whitespace=error-all $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch did not apply' }
+          $tree = git write-tree
+          $rsTree = git rev-parse "$($tree):codex-rs"
+          if ($rsTree -ne $env:EXPECTED_TREE) { throw "Unexpected source $rsTree" }
+          if ((git rev-parse ':codex-rs/core/src/hook_runtime.rs') -ne $env:HOOK_BLOB) { throw 'Wrong hook source' }
+          $delta = @(git diff --cached --name-only)
+          if ($delta.Count -ne 15) { throw 'Expected exactly 15 changes' }
+          git diff --exit-code --
+          if ($LASTEXITCODE -ne 0) { throw 'Local changes' }
+          "checked_source=$rsTree files=$($delta.Count) patch=$env:PATCH_HASH"
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP ct)" >> $env:GITHUB_ENV
+          "STABLE_GIT_COMMIT=$env:SOURCE_COMMIT" >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ env.TARGET }}
+      - name: Align only the version numbers of the 182 local packages with the tag
+        working-directory: codex-rs
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, tomllib
+          p = Path("Cargo.lock")
+          data = p.read_bytes()
+          assert hashlib.sha256(data).hexdigest() == "169a68a2814a9c7a7c19991fc332e6d9aecb7bcaf1ebfe19eb201b1506940c62"
+          version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
+          assert version == "0.180.0-alpha.5.1"
+          old = tomllib.loads(data.decode())["package"]
+          assert sum("source" not in p for p in old) == 182
+          assert sum("source" in p for p in old) == 1350
+          expected = [dict(p, version=version) if "source" not in p else p for p in old]
+          updated = data.replace(b'version = "0.0.0"', b'version = "' + version.encode() + b'"')
+          assert tomllib.loads(updated.decode())["package"] == expected
+          assert hashlib.sha256(updated).hexdigest() == "865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
+          p.write_bytes(updated)
+          print("checked_lock=" + hashlib.sha256(p.read_bytes()).hexdigest() + " internal=182 external_unchanged=1350")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Lock mismatch' }
+          git add -- Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Lock staging failed' }
+      - name: Stage synthetic fixtures in the separate test job only
+        run: |
+          $p = 'verification/70625-fixtures.patch'
+          if ((Get-FileHash -LiteralPath $p).Hash -ne 'BA368A7B145B7283243690F9B58A2F25887D7589E66C86EDF77538A58FBF707C') { throw 'Test patch' }
+          git apply --whitespace=error-all $p
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture did not apply' }
+          $paths = @(git diff --name-only)
+          if ($paths.Count -ne 3) { throw 'Unexpected changes' }
+          foreach ($file in @('codex-rs/core/tests/suite/hooks_mcp.rs','codex-rs/core/tests/suite/mod.rs','codex-rs/rmcp-client/src/bin/test_stdio_server.rs')) {
+            if ($file -notin $paths) { throw 'Unexpected test file' }
+          }
+      - name: Compile the test MCP server without credentials
+        id: server
+        working-directory: codex-rs
+        run: cargo build --locked -p codex-rmcp-client --bin test_stdio_server
+      - name: Verify native transport and SQLite state using synthetic plugins
+        working-directory: codex-rs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cases = @(
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_clean'; proof = 'synthetic_four mode=clean hooks=12 calls=3+1 sqlite=enabled' },
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_external'; proof = 'synthetic_four mode=external hooks=12 calls=3+1 sqlite=polluted' },
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_structured'; proof = 'synthetic_four mode=structured hooks=12 calls=3+1 sqlite=polluted' },
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_whitespace'; proof = 'synthetic_four mode=whitespace hooks=12 calls=3+1 sqlite=polluted' },
+            @{ name = 'suite::hooks_mcp::bundled_cleanup_hook_preserves_thread_memory_mode'; proof = 'verified_bundled_cleanup_calls=1 memory_mode=enabled' },
+            @{ name = 'suite::hooks_mcp::mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured'; proof = 'verified_external_context_memory_mode=polluted' }
+          )
+          cargo test --locked -p codex-core --test all --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'Integration test compile failed' }
+          $failures = @()
+          foreach ($case in $cases) {
+            $testName = $case.name
+            cargo test --locked -p codex-core --test all $testName -- --exact --nocapture 2>&1 | Tee-Object -Variable testLog | Write-Output
+            $testExit = $LASTEXITCODE
+            $logText = $testLog | Out-String -Width 4096
+            if ($testExit -ne 0) {
+              $failures += "Integration test failed: $testName (exit $testExit)"
+            } elseif (-not $logText.Contains('test result: ok. 1 passed; 0 failed; 0 ignored;')) {
+              $failures += "Expected one executed and passing integration test: $testName"
+            } elseif (-not $logText.Contains($case.proof)) {
+              $failures += "Missing proof that the SQLite assertion actually ran: $testName"
+            }
+          }
+          if ($failures.Count -gt 0) {
+            throw ($failures -join [Environment]::NewLine)
+          }
+      - name: Verify bundled hook policy and dormant server handling
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: codex-rs
+        run: |
+          $groups = @(
+            @{ crate = 'codex-hooks'; pattern = 'bundled_cleanup'; names = @('bundled_cleanup_hooks_are_trusted_without_saved_hashes','bundled_cleanup_trust_does_not_extend_to_other_handlers','bundled_cleanup_trust_requires_matching_plugin_server_and_event') },
+            @{ crate = 'codex-mcp'; pattern = 'cleanup_skips_only_an_unrequested_private_local_stdio_connection'; names = @('cleanup_skips_only_an_unrequested_private_local_stdio_connection') }
+          )
+          foreach ($group in $groups) {
+            cargo test --locked -p $group.crate --lib $group.pattern -- --test-threads=1 2>&1 | Tee-Object -Variable lines | Write-Output
+            if ($LASTEXITCODE -ne 0) { throw "Test failure in $($group.crate)" }
+            $log = $lines | Out-String -Width 4096
+            foreach ($needle in $group.names) {
+              if (!$log.Contains("::$needle ... ok")) { throw "Test did not execute $needle" }
+            }
+          }

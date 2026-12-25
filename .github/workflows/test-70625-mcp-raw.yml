@@ -21,8 +21,8 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      EXPECTED_TREE: 68b1fd0294522e13cfaf40c14ff756bb9a4c51ca
-      PATCH_HASH: b487730e9f068111f16774b0b916910564228bb2426683aea533b3b130e58392
+      EXPECTED_TREE: b8b559b25c9b9658593c0d43bc5437b7069981dc
+      PATCH_HASH: bb0a86a795d52fa081bc075c42e1deb6e382af38b5f1b7a67f4679db52fbd039
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
       CARGO_TERM_COLOR: never
@@ -92,12 +92,12 @@ jobs:
       - name: Stage synthetic fixtures in the separate test job only
         run: |
           $p = 'verification/70625-fixtures.patch'
-          if ((Get-FileHash -LiteralPath $p).Hash -ne '91E6EFE8FA167C8425E3DFB64655C008070B51379B0520450A62F8BF64D6F752') { throw 'Test patch' }
+          if ((Get-FileHash -LiteralPath $p).Hash -ne '16A33BA559FAE1C70FB3937249691C0446B475ACFB942689119F411F3871DB6A') { throw 'Test patch' }
           git apply --whitespace=error-all $p
           if ($LASTEXITCODE -ne 0) { throw 'Fixture did not apply' }
           $paths = @(git diff --name-only)
-          if ($paths.Count -ne 3) { throw 'Unexpected changes' }
-          foreach ($file in @('codex-rs/core/tests/suite/hooks_mcp.rs','codex-rs/core/tests/suite/mod.rs','codex-rs/rmcp-client/src/bin/test_stdio_server.rs')) {
+          if ($paths.Count -ne 6) { throw 'Unexpected changes' }
+          foreach ($file in @('codex-rs/hooks/src/events/stop.rs','codex-rs/hooks/src/events/interrupt_tests.rs','codex-rs/codex-mcp/src/binding_tests.rs','codex-rs/core/tests/suite/hooks_mcp.rs','codex-rs/core/tests/suite/mod.rs','codex-rs/rmcp-client/src/bin/test_stdio_server.rs')) {
             if ($file -notin $paths) { throw 'Unexpected test file' }
           }
       - name: Compile the test MCP server without credentials
@@ -106,10 +106,12 @@ jobs:
         run: cargo build --locked -p codex-rmcp-client --bin test_stdio_server
       - name: Verify native transport and SQLite state using synthetic plugins
         working-directory: codex-rs
-        timeout-minutes: 32
+        timeout-minutes: 45
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $cases = @(
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_ack'; proof = 'synthetic_four mode=ack hooks=12 calls=3+1 sqlite=enabled' },
+            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_near'; proof = 'synthetic_four mode=near hooks=12 calls=3+1 sqlite=polluted' },
             @{ name = 'suite::hooks_mcp::four_synthetic_plugins_clean'; proof = 'synthetic_four mode=clean hooks=12 calls=3+1 sqlite=enabled' },
             @{ name = 'suite::hooks_mcp::four_synthetic_plugins_external'; proof = 'synthetic_four mode=external hooks=12 calls=3+1 sqlite=polluted' },
             @{ name = 'suite::hooks_mcp::four_synthetic_plugins_structured'; proof = 'synthetic_four mode=structured hooks=12 calls=3+1 sqlite=polluted' },
@@ -152,6 +154,8 @@ jobs:
         working-directory: codex-rs
         run: |
           $groups = @(
+            @{ crate = 'codex-hooks'; pattern = 'bundled_ack'; names = @('bundled_ack_parser_interrupt','bundled_ack_parser_stop_and_subagent') },
+            @{ crate = 'codex-mcp'; pattern = 'bundled_ack'; names = @('bundled_ack_roundtrips_through_rmcp') },
             @{ crate = 'codex-hooks'; pattern = 'bundled_cleanup'; names = @('bundled_cleanup_hooks_are_trusted_without_saved_hashes','bundled_cleanup_trust_does_not_extend_to_other_handlers','bundled_cleanup_trust_requires_matching_plugin_server_and_event') },
             @{ crate = 'codex-mcp'; pattern = 'cleanup_skips_only_an_unrequested_private_local_stdio_connection'; names = @('cleanup_skips_only_an_unrequested_private_local_stdio_connection') }
           )

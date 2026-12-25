@@ -125,7 +125,7 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
  async fn mcp_tool_hook_blocks_model_tool_without_recursive_hooks_or_approval() -> Result<()> {
      skip_if_no_network!(Ok(()));
  
-@@ -1484,3 +1596,194 @@
+@@ -1484,3 +1596,208 @@
  
      Ok(())
  }
@@ -206,7 +206,7 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
 +                let McpServerTransportConfig::Stdio { env, .. } = &mut cleanup.transport else { unreachable!() };
 +                *env=Some(HashMap::from([
 +                 ("MCP_TEST_TURN_ENDED_RECORD".to_string(),config.cwd.join(format!("{name}.log")).to_string_lossy().into_owned()),
-+                 ("MCP_TEST_RAW_SHAPE".to_string(),if name=="cua_repl" {mode} else {"clean"}.to_string())
++                 ("MCP_TEST_RAW_SHAPE".to_string(),if name=="cua_repl" || mode=="ack" {mode} else {"clean"}.to_string())
 +                ]));
 +                cleanup.enabled_tools = Some(vec!["turn_ended".to_string()]);
 +                servers.insert(name.to_string(),cleanup);
@@ -272,7 +272,7 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
 +            vec!["turn_ended"; count]
 +        );
 +    }
-+    let expected = if mode == "clean" {
++    let expected = if matches!(mode, "clean" | "ack") {
 +        "enabled"
 +    } else {
 +        "polluted"
@@ -320,6 +320,20 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
 +    .await
 +    .context("fixture timed out")?
 +}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_ack() -> Result<()> {
++    tokio::time::timeout(Duration::from_secs(80), run_four_cleanup_fixtures("ack"))
++        .await
++        .context("fixture timed out")?
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn four_synthetic_plugins_near() -> Result<()> {
++    tokio::time::timeout(Duration::from_secs(80), run_four_cleanup_fixtures("near"))
++        .await
++        .context("fixture timed out")?
++}
 diff --git a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs b/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
 --- a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
 +++ b/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
@@ -353,7 +367,7 @@ diff --git a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs b/codex-rs/rmcp-c
          if std::env::var_os("MCP_TEST_ENABLE_NODE_REPL_JS").is_some() {
              #[expect(clippy::expect_used)]
              let schema: JsonObject = serde_json::from_value(json!({
-@@ -847,6 +856,26 @@
+@@ -847,6 +856,33 @@
                      .map_err(|err| McpError::internal_error(err.to_string(), None))?;
                  Ok(Self::structured_result(json!({ "cwd": cwd })))
              }
@@ -371,6 +385,13 @@ diff --git a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs b/codex-rs/rmcp-c
 +                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
 +                let mut result=CallToolResult::success(Vec::new());
 +                match std::env::var("MCP_TEST_RAW_SHAPE").as_deref() {
++                    Ok("ack") | Ok("near") => {
++                        let text = if std::env::var("MCP_TEST_RAW_SHAPE").as_deref() == Ok("ack") { "{}" } else { "{} " };
++                        result = serde_json::from_value(serde_json::json!({
++                            "content": [{"type":"text","text":text}],
++                            "isError": false
++                        })).expect("ack fixture");
++                    }
 +                    Ok("structured") => result.structured_content=Some(serde_json::json!({"synthetic":true})),
 +                    Ok("whitespace") => result=CallToolResult::success(vec![rmcp::model::ContentBlock::text("   ".to_string())]),
 +                    _ => {}
@@ -392,3 +413,55 @@ diff --git a/codex-rs/core/tests/suite/mod.rs b/codex-rs/core/tests/suite/mod.rs
  mod hooks_mcp;
  mod hooks_plugin_policy_refresh;
  mod image_rollout;
+diff --git a/codex-rs/hooks/src/events/stop.rs b/codex-rs/hooks/src/events/stop.rs
+--- a/codex-rs/hooks/src/events/stop.rs
++++ b/codex-rs/hooks/src/events/stop.rs
+@@ -697,6 +697,18 @@
+         );
+     }
+ 
++    #[test]
++    fn bundled_ack_parser_stop_and_subagent() {
++        for event in [HookEventName::Stop, HookEventName::SubagentStop] {
++            let mut h = handler();
++            h.event_name = event;
++            let parsed = parse_completed(&h, run_result(Some(0), "{}", ""), None);
++            assert_eq!(parsed.data, StopHandlerData::default());
++            assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);
++            assert!(parsed.completed.run.entries.is_empty());
++        }
++    }
++
+     fn handler() -> ConfiguredHandler {
+         handler_with_async(/*async*/ false)
+     }
+diff --git a/codex-rs/hooks/src/events/interrupt_tests.rs b/codex-rs/hooks/src/events/interrupt_tests.rs
+--- a/codex-rs/hooks/src/events/interrupt_tests.rs
++++ b/codex-rs/hooks/src/events/interrupt_tests.rs
+@@ -133,3 +133,11 @@
+         error: None,
+     }
+ }
++
++#[test]
++fn bundled_ack_parser_interrupt() {
++    let parsed = parse("{}", Some(0));
++    assert_eq!(parsed.data, InterruptHandlerData);
++    assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);
++    assert!(parsed.completed.run.entries.is_empty());
++}
+diff --git a/codex-rs/codex-mcp/src/binding_tests.rs b/codex-rs/codex-mcp/src/binding_tests.rs
+--- a/codex-rs/codex-mcp/src/binding_tests.rs
++++ b/codex-rs/codex-mcp/src/binding_tests.rs
+@@ -597,3 +597,11 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn bundled_ack_roundtrips_through_rmcp() {
++    let raw = serde_json::json!({"content":[{"type":"text","text":"{}"}],"isError":false});
++    let typed = serde_json::from_value(raw.clone()).expect("RMCP response");
++    let converted = super::call_tool_result_from_rmcp(typed);
++    assert_eq!(serde_json::to_value(converted).expect("protocol response"), raw);
++}

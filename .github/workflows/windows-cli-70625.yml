@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'lprati70/codex'
+    if: github.repository == 'lprati70/codex' && !startsWith(github.event.head_commit.message, 'Verify 70625 artifact ')
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -107,3 +107,93 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 1
+
+  verify:
+    if: github.repository == 'lprati70/codex' && startsWith(github.event.head_commit.message, 'Verify 70625 artifact ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    steps:
+      - name: Fetch this run's existing archive without executing it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/lprati70/codex/actions/artifacts/17823354287/zip > bundle.zip
+      - name: Check archive, file hashes and CodeView identity offline
+        shell: python
+        run: |
+          import hashlib, json, struct, zipfile, uuid
+          from pathlib import Path
+          
+          def sha(f):
+              return hashlib.file_digest(f, 'sha256').hexdigest()
+          
+          with open("bundle.zip","rb") as f:
+              assert sha(f) == "c87e450a5a810b1f77d1afb81d8828b917cfc9642197be1f0f39d03d1bc3288c"
+          print("ZIP SHA256 OK")
+          with zipfile.ZipFile("bundle.zip") as z:
+              m=json.loads(z.read("manifest.json").decode("utf-8-sig"))
+              assert m["source"]=="c9440b5d3f864bbe7739d929ebda3b9c0cf380fc"
+              assert m["hookBlob"]=="518eff8f4463a528d4559e70eca210607bb2747c"
+              assert m["workflowCommit"]=="ffba684bacf0c9d90a0d7fd55a59407f84fa679c"
+              assert m["run"]=="51719389067" and m["version"]=="codex-cli 0.0.0"
+              assert len(z.namelist())==12 and len(m["files"])==11
+              assert {x["name"] for x in m["files"]}==set(z.namelist())-{"manifest.json"}
+              for x in m["files"]:
+                  n=x["name"]
+                  assert z.getinfo(n).file_size==x["bytes"]
+                  with z.open(n) as f:
+                      assert sha(f)==x["sha256"].lower()
+                  if n in ("codex.exe","codex.pdb"):
+                      z.extract(n)
+              print("Source, version and 11 file hashes OK")
+          def fields(data,at,fmt):
+              return struct.unpack_from("<"+fmt,data,at)
+          def pe():
+              with open("codex.exe","rb") as f:
+                  h=f.read(16384)
+                  pos,=fields(h,60,"I")
+                  assert h[pos:pos+4]==b"PE\0\0"
+                  machine,n=fields(h,pos+4,"HH")
+                  assert machine==0x8664 and fields(h,pos+24,"H")== (523,)
+                  sections=pos+24+fields(h,pos+20,"H")[0]
+                  rva,size=fields(h,pos+24+112+6*8,"II")
+                  for i in range(n):
+                      start,length,raw=fields(h,sections+40*i+12,"III")
+                      if start<=rva and rva+size<=start+length:
+                          f.seek(raw+rva-start)
+                          debug=f.read(size)
+                          for k in range(0,size,28):
+                              typ,nb,_,ptr=fields(debug,k+12,"4I")
+                              if typ==2 and nb>=24:
+                                  f.seek(ptr)
+                                  x=f.read(24)
+                                  if x[:4]==b"RSDS":
+                                      return fields(x,4,"16sI")
+              raise ValueError("No x64 CodeView record")
+          def pdb():
+              with open("codex.pdb","rb") as f:
+                  h=f.read(56)
+                  assert h[:32]==b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+                  bs,_,blocks,size,_,addr=fields(h,32,"6I")
+                  assert bs in (512,1024,2048,4096,8192,16384,32768)
+                  def block(i):
+                      assert i<blocks
+                      f.seek(i*bs)
+                      return f.read(bs)
+                  def count(n):
+                      return (n+bs-1)//bs
+                  indices=fields(block(addr),0,str(count(size))+"I")
+                  table=b"".join(block(i) for i in indices)[:size]
+                  n,zero,one=fields(table,0,"III")
+                  assert n>=2 and 28<=one<0xffffffff
+                  offset=4*(1+n+(0 if zero==0xffffffff else count(zero)))
+                  info=block(fields(table,offset,"I")[0])
+                  return info[12:28],fields(info,8,"I")[0]
+          guid,age=pe()
+          assert guid!=bytes(16) and (guid,age)==pdb()
+          print("EXE and PDB match",uuid.UUID(bytes_le=guid),"Age",age)
+          import mmap
+          with open("codex.pdb","rb") as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+              for marker in (b"hook_run_may_include_external_context", b"HookRunSummary",b"latest_call_tool",b"run_mcp_tool"):
+                  print("PDB contains name",marker.decode(),data.find(marker)>=0)

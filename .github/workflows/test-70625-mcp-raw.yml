@@ -24,7 +24,8 @@ jobs:
       EXPECTED_TREE: 68b1fd0294522e13cfaf40c14ff756bb9a4c51ca
       PATCH_HASH: b487730e9f068111f16774b0b916910564228bb2426683aea533b3b130e58392
       CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '3'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_TERM_COLOR: never
       RUST_MIN_STACK: '16777216'
       LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
     steps:
@@ -91,7 +92,7 @@ jobs:
       - name: Stage synthetic fixtures in the separate test job only
         run: |
           $p = 'verification/70625-fixtures.patch'
-          if ((Get-FileHash -LiteralPath $p).Hash -ne 'BA368A7B145B7283243690F9B58A2F25887D7589E66C86EDF77538A58FBF707C') { throw 'Test patch' }
+          if ((Get-FileHash -LiteralPath $p).Hash -ne '91E6EFE8FA167C8425E3DFB64655C008070B51379B0520450A62F8BF64D6F752') { throw 'Test patch' }
           git apply --whitespace=error-all $p
           if ($LASTEXITCODE -ne 0) { throw 'Fixture did not apply' }
           $paths = @(git diff --name-only)
@@ -105,6 +106,7 @@ jobs:
         run: cargo build --locked -p codex-rmcp-client --bin test_stdio_server
       - name: Verify native transport and SQLite state using synthetic plugins
         working-directory: codex-rs
+        timeout-minutes: 32
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $cases = @(
@@ -120,9 +122,20 @@ jobs:
           $failures = @()
           foreach ($case in $cases) {
             $testName = $case.name
-            cargo test --locked -p codex-core --test all $testName -- --exact --nocapture 2>&1 | Tee-Object -Variable testLog | Write-Output
-            $testExit = $LASTEXITCODE
-            $logText = $testLog | Out-String -Width 4096
+            Write-Output "Running $testName with a 120 second hard limit"
+            $outPath = Join-Path $env:RUNNER_TEMP 'result-out.txt'
+            $errPath = Join-Path $env:RUNNER_TEMP 'result-err.txt'
+            $p = Start-Process -FilePath 'cargo.exe' -ArgumentList @('test','--locked','-p','codex-core','--test','all',$testName,'--','--exact','--nocapture') -WindowStyle Hidden -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+            if (!$p.WaitForExit(120000)) {
+              $p.Kill($true)
+              $p.WaitForExit()
+              $failures += "Timeout: $testName"
+              continue
+            }
+            $p.WaitForExit()
+            $testExit = $p.ExitCode
+            $logText = [IO.File]::ReadAllText($outPath) + [Environment]::NewLine + [IO.File]::ReadAllText($errPath)
+            Write-Output $logText
             if ($testExit -ne 0) {
               $failures += "Integration test failed: $testName (exit $testExit)"
             } elseif (-not $logText.Contains('test result: ok. 1 passed; 0 failed; 0 ignored;')) {

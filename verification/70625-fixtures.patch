@@ -125,7 +125,7 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
  async fn mcp_tool_hook_blocks_model_tool_without_recursive_hooks_or_approval() -> Result<()> {
      skip_if_no_network!(Ok(()));
  
-@@ -1484,3 +1596,159 @@
+@@ -1484,3 +1596,194 @@
  
      Ok(())
  }
@@ -217,12 +217,30 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
 +        })
 +        .build(&server)
 +        .await?;
-+    for name in ["node_repl", "cua_repl"] {
-+        wait_for_mcp_server(&test.codex, name).await?;
-+    }
++    // One startup event contains the full set of servers for this thread.
++    let startup = tokio::time::timeout(Duration::from_secs(30), async {
++        loop {
++            let item = test.codex.next_event().await.expect("MCP event stream");
++            if let EventMsg::McpStartupComplete(summary) = item.msg {
++                break summary;
++            }
++        }
++    })
++    .await
++    .context("MCP startup timed out")?;
++    let mut servers = vec!["node_repl", "cua_repl"];
 +    if mode == "external" {
-+        wait_for_mcp_server(&test.codex, RMCP_SERVER).await?;
++        servers.push(RMCP_SERVER);
 +    }
++    for server in servers {
++        assert!(
++            startup.ready.iter().any(|name| name == server),
++            "missing {server} {startup:?}"
++        );
++        assert!(!startup.failed.iter().any(|f| f.server == server));
++        assert!(!startup.cancelled.iter().any(|name| name == server));
++    }
++    eprintln!("synthetic_ready mode={mode}");
 +    let list = test.codex.list_hooks();
 +    for plugin in ["browser", "chrome", "computer-use", "unified-computer-use"] {
 +        let id = format!("{plugin}@openai-bundled");
@@ -268,22 +286,39 @@ diff --git a/codex-rs/core/tests/suite/hooks_mcp.rs b/codex-rs/core/tests/suite/
 +}
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn four_synthetic_plugins_clean() -> Result<()> {
-+    run_four_cleanup_fixtures("clean").await
++    tokio::time::timeout(Duration::from_secs(80), run_four_cleanup_fixtures("clean"))
++        .await
++        .context("fixture timed out")?
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn four_synthetic_plugins_external() -> Result<()> {
-+    run_four_cleanup_fixtures("external").await
++    tokio::time::timeout(
++        Duration::from_secs(80),
++        run_four_cleanup_fixtures("external"),
++    )
++    .await
++    .context("fixture timed out")?
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn four_synthetic_plugins_structured() -> Result<()> {
-+    run_four_cleanup_fixtures("structured").await
++    tokio::time::timeout(
++        Duration::from_secs(80),
++        run_four_cleanup_fixtures("structured"),
++    )
++    .await
++    .context("fixture timed out")?
 +}
 +
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn four_synthetic_plugins_whitespace() -> Result<()> {
-+    run_four_cleanup_fixtures("whitespace").await
++    tokio::time::timeout(
++        Duration::from_secs(80),
++        run_four_cleanup_fixtures("whitespace"),
++    )
++    .await
++    .context("fixture timed out")?
 +}
 diff --git a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs b/codex-rs/rmcp-client/src/bin/test_stdio_server.rs
 --- a/codex-rs/rmcp-client/src/bin/test_stdio_server.rs

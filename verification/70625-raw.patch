@@ -1,0 +1,448 @@
+diff --git a/codex-rs/core/src/hook_runtime.rs b/codex-rs/core/src/hook_runtime.rs
+index 92162c9..1255398 100644
+--- a/codex-rs/core/src/hook_runtime.rs
++++ b/codex-rs/core/src/hook_runtime.rs
+@@ -982,19 +982,42 @@ async fn emit_hook_started_events(
+     }
+ }
+ 
++fn hook_run_may_include_external_context(run: &HookRunSummary) -> bool {
++    if run.handler_type != HookHandlerType::McpTool
++        || !matches!(
++            run.status,
++            HookRunStatus::Completed | HookRunStatus::Blocked | HookRunStatus::Stopped
++        )
++    {
++        return false;
++    }
++
++    // Discovery admits bundled lifecycle cleanup hooks through its existing allowlist.
++    // Require raw emptiness as well as an empty summary, including a skipped dormant
++    // REPL cleanup. Other builtin hooks (such as app-backed SessionStart hooks),
++    // ordinary MCP hooks, and cleanup hooks with output or control effects remain
++    // subject to the external-context filter.
++    let completed_bundled_cleanup = run.builtin
++        && run.source == HookSource::Plugin
++        && matches!(
++            run.event_name,
++            HookEventName::Stop | HookEventName::Interrupt | HookEventName::SubagentStop
++        )
++        && run.status == HookRunStatus::Completed
++        && run.empty_repl_cleanup
++        && run.entries.is_empty();
++    !completed_bundled_cleanup
++}
++
+ pub(crate) async fn emit_hook_completed_events(
+     sess: &Arc<Session>,
+     turn_context: &Arc<TurnContext>,
+     completed_events: Vec<HookCompletedEvent>,
+ ) {
+     if turn_context.config.memories.disable_on_external_context
+-        && completed_events.iter().any(|completed| {
+-            completed.run.handler_type == HookHandlerType::McpTool
+-                && matches!(
+-                    completed.run.status,
+-                    HookRunStatus::Completed | HookRunStatus::Blocked | HookRunStatus::Stopped
+-                )
+-        })
++        && completed_events
++            .iter()
++            .any(|completed| hook_run_may_include_external_context(&completed.run))
+     {
+         state_db::mark_thread_memory_mode_polluted(
+             sess.services.state_db.as_deref(),
+@@ -1214,6 +1237,8 @@ mod tests {
+     use codex_protocol::protocol::HookEventName;
+     use codex_protocol::protocol::HookExecutionMode;
+     use codex_protocol::protocol::HookHandlerType;
++    use codex_protocol::protocol::HookOutputEntry;
++    use codex_protocol::protocol::HookOutputEntryKind;
+     use codex_protocol::protocol::HookRunStatus;
+     use codex_protocol::protocol::HookScope;
+     use codex_protocol::protocol::HookSource;
+@@ -1228,6 +1253,7 @@ mod tests {
+     use super::emit_hook_completed_events;
+     use super::emit_hook_started_events;
+     use super::hook_run_analytics_payload;
++    use super::hook_run_may_include_external_context;
+     use super::hook_run_metric_tags;
+     use crate::session::tests::make_session_and_context;
+     use crate::session::tests::make_session_and_context_with_rx;
+@@ -1466,6 +1492,91 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn completed_bundled_cleanup_without_output_does_not_pollute_memory() {
++        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
++        run.handler_type = HookHandlerType::McpTool;
++        run.builtin = true;
++        run.empty_repl_cleanup = true;
++
++        for event_name in [
++            HookEventName::Stop,
++            HookEventName::Interrupt,
++            HookEventName::SubagentStop,
++        ] {
++            run.event_name = event_name;
++            assert!(
++                !hook_run_may_include_external_context(&run),
++                "{event_name:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn empty_summary_without_raw_confirmation_still_pollutes_memory() {
++        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
++        run.handler_type = HookHandlerType::McpTool;
++        run.builtin = true;
++        assert!(run.entries.is_empty());
++        assert!(hook_run_may_include_external_context(&run));
++    }
++
++    #[test]
++    fn ordinary_mcp_hooks_and_other_builtin_hooks_pollute_memory() {
++        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
++        run.handler_type = HookHandlerType::McpTool;
++        assert!(hook_run_may_include_external_context(&run));
++
++        run.builtin = true;
++        run.empty_repl_cleanup = true;
++        run.event_name = HookEventName::SessionStart;
++        assert!(hook_run_may_include_external_context(&run));
++
++        run.event_name = HookEventName::Stop;
++        run.source = HookSource::User;
++        assert!(hook_run_may_include_external_context(&run));
++    }
++
++    #[test]
++    fn bundled_cleanup_with_output_or_control_effects_pollutes_memory() {
++        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::Plugin);
++        run.handler_type = HookHandlerType::McpTool;
++        run.builtin = true;
++        run.empty_repl_cleanup = true;
++
++        for kind in [
++            HookOutputEntryKind::Context,
++            HookOutputEntryKind::Feedback,
++            HookOutputEntryKind::Stop,
++            HookOutputEntryKind::Warning,
++            HookOutputEntryKind::Error,
++        ] {
++            run.entries = vec![HookOutputEntry {
++                kind,
++                text: "hook output".to_string(),
++            }];
++            assert!(hook_run_may_include_external_context(&run), "{kind:?}");
++        }
++
++        run.entries.clear();
++        for status in [HookRunStatus::Blocked, HookRunStatus::Stopped] {
++            run.status = status;
++            assert!(hook_run_may_include_external_context(&run), "{status:?}");
++        }
++    }
++
++    #[test]
++    fn failed_running_and_non_mcp_hooks_keep_their_previous_classification() {
++        let mut run = sample_hook_run(HookRunStatus::Completed, HookSource::User);
++        assert!(!hook_run_may_include_external_context(&run));
++
++        run.handler_type = HookHandlerType::McpTool;
++        for status in [HookRunStatus::Failed, HookRunStatus::Running] {
++            run.status = status;
++            assert!(!hook_run_may_include_external_context(&run), "{status:?}");
++        }
++    }
++
+     fn sample_hook_run(status: HookRunStatus, source: HookSource) -> HookRunSummary {
+         HookRunSummary {
+             id: "stop:0:/tmp/hooks.json".to_string(),
+@@ -1473,6 +1584,7 @@ mod tests {
+             handler_type: HookHandlerType::Command,
+             execution_mode: HookExecutionMode::Sync,
+             builtin: false,
++            empty_repl_cleanup: false,
+             scope: HookScope::Turn,
+             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
+             source,
+diff --git a/codex-rs/hooks/src/engine/command_runner.rs b/codex-rs/hooks/src/engine/command_runner.rs
+index 19550ab..253ee7e 100644
+--- a/codex-rs/hooks/src/engine/command_runner.rs
++++ b/codex-rs/hooks/src/engine/command_runner.rs
+@@ -277,6 +277,7 @@ pub(crate) async fn run_command(
+             Err(error) => (None, String::new(), String::new(), Some(error.to_string())),
+         };
+         return HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
+@@ -443,6 +444,7 @@ fn finish_command_run(
+ ) -> HandlerRunResult {
+     Span::current().record("hook.command_outcome", completion.outcome);
+     HandlerRunResult {
++        empty_repl_cleanup: false,
+         encrypted_context: Vec::new(),
+         structured_content: None,
+         context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
+diff --git a/codex-rs/hooks/src/engine/dispatcher.rs b/codex-rs/hooks/src/engine/dispatcher.rs
+index 242ad1b..dbd7fbb 100644
+--- a/codex-rs/hooks/src/engine/dispatcher.rs
++++ b/codex-rs/hooks/src/engine/dispatcher.rs
+@@ -101,6 +101,7 @@ pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
+     };
+     HookRunSummary {
+         builtin: handler.builtin,
++        empty_repl_cleanup: false,
+         id: handler.run_id(),
+         event_name: handler.event_name,
+         handler_type: handler.handler_type(),
+@@ -349,6 +350,7 @@ pub(crate) fn completed_summary(
+     };
+     HookRunSummary {
+         builtin: handler.builtin,
++        empty_repl_cleanup: run_result.empty_repl_cleanup,
+         id: handler.run_id(),
+         event_name: handler.event_name,
+         handler_type: handler.handler_type(),
+diff --git a/codex-rs/hooks/src/engine/mcp_runner.rs b/codex-rs/hooks/src/engine/mcp_runner.rs
+index 498e1ff..17c1856 100644
+--- a/codex-rs/hooks/src/engine/mcp_runner.rs
++++ b/codex-rs/hooks/src/engine/mcp_runner.rs
+@@ -23,6 +23,20 @@ use crate::mcp::HookMcpExecutor;
+ // The memory producer bounds the decrypted tokens. The runner can only bound the ciphertext.
+ const MAX_ENCRYPTED_CONTEXT_BYTES: usize = 40_000;
+ 
++fn is_bundled_repl_cleanup(builtin: bool, server: &str, tool: &str) -> bool {
++    builtin && is_node_repl_backed_server(server) && tool == "turn_ended"
++}
++
++fn is_empty_repl_cleanup(
++    bundled_repl_cleanup: bool,
++    result: &codex_protocol::mcp::CallToolResult,
++) -> bool {
++    bundled_repl_cleanup
++        && result.is_error != Some(true)
++        && result.content.is_empty()
++        && result.structured_content.is_none()
++}
++
+ /// Expands an MCP argument template against this hook event and invokes the configured tool.
+ #[tracing::instrument(
+     name = "codex.hooks.mcp_tool",
+@@ -47,6 +61,8 @@ pub(crate) async fn run_mcp_tool(
+     let started = Instant::now();
+     let timeout_started = tokio::time::Instant::now();
+     let duration = Duration::from_secs(handler.timeout_sec);
++    let bundled_repl_cleanup = is_bundled_repl_cleanup(handler.builtin, server, tool);
++    let mut empty_repl_cleanup = false;
+     let result = async {
+         if let Some(trust) = &handler.plugin_trust {
+             tokio::time::timeout(duration, trust.verify())
+@@ -81,9 +97,7 @@ pub(crate) async fn run_mcp_tool(
+         }
+         let output = executor
+             .execute(HookMcpCall {
+-                skip_dormant_repl_cleanup: handler.builtin
+-                    && is_node_repl_backed_server(server)
+-                    && tool == "turn_ended",
++                skip_dormant_repl_cleanup: bundled_repl_cleanup,
+                 expected_app_connector_id: match &handler.kind {
+                     ConfiguredHandlerKind::McpTool {
+                         expected_app_connector_id,
+@@ -144,6 +158,9 @@ pub(crate) async fn run_mcp_tool(
+             output.result.is_error != Some(true),
+             "MCP tool returned an error: {stdout}"
+         );
++        // The text projection drops non-text blocks. Inspect the complete result before
++        // moving it and retain only an affirmative bit, never the payload.
++        empty_repl_cleanup = is_empty_repl_cleanup(bundled_repl_cleanup, &output.result);
+         Ok((
+             stdout,
+             encrypted_context,
+@@ -173,6 +190,7 @@ pub(crate) async fn run_mcp_tool(
+             ),
+         };
+     HandlerRunResult {
++        empty_repl_cleanup,
+         encrypted_context,
+         structured_content,
+         context_metadata: ContentItemMetadata::tool(source_tool_namespace.map(Into::into)),
+diff --git a/codex-rs/hooks/src/engine/mcp_runner_tests.rs b/codex-rs/hooks/src/engine/mcp_runner_tests.rs
+index e5bc98a..a00de20 100644
+--- a/codex-rs/hooks/src/engine/mcp_runner_tests.rs
++++ b/codex-rs/hooks/src/engine/mcp_runner_tests.rs
+@@ -10,6 +10,8 @@ use serde_json::Value;
+ use serde_json::json;
+ 
+ use super::expand_mcp_argument_template;
++use super::is_bundled_repl_cleanup;
++use super::is_empty_repl_cleanup;
+ use super::run_mcp_tool;
+ use crate::engine::ConfiguredHandler;
+ use crate::engine::ConfiguredHandlerKind;
+@@ -154,3 +156,36 @@ async fn mcp_tool_results_use_command_hook_output_contract() {
+         }]
+     );
+ }
++
++#[test]
++fn memory_exemption_needs_empty_raw_repl_cleanup() {
++    let mut result = codex_protocol::mcp::CallToolResult {
++        content: Vec::new(),
++        structured_content: None,
++        is_error: None,
++        meta: None,
++    };
++    for server in ["node_repl", "cua_repl"] {
++        assert!(is_bundled_repl_cleanup(true, server, "turn_ended"));
++        assert!(!is_bundled_repl_cleanup(false, server, "turn_ended"));
++        assert!(!is_bundled_repl_cleanup(true, server, "js"));
++    }
++    assert!(!is_bundled_repl_cleanup(true, "other", "turn_ended"));
++    assert!(!is_empty_repl_cleanup(false, &result));
++    assert!(is_empty_repl_cleanup(true, &result));
++    result.is_error = Some(true);
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.is_error = Some(false);
++    result.structured_content = Some(json!({}));
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.structured_content = None;
++    for block in [
++        json!({"type": "image", "data": "AA==", "mimeType": "image/png"}),
++        json!({"type": "text", "text": ""}),
++        json!({"type": "text", "text": "   "}),
++        json!({"type": "text", "text": "{}"}),
++    ] {
++        result.content = vec![block];
++        assert!(!is_empty_repl_cleanup(true, &result));
++    }
++}
+diff --git a/codex-rs/hooks/src/engine/mod.rs b/codex-rs/hooks/src/engine/mod.rs
+index b4252a3..46e0f47 100644
+--- a/codex-rs/hooks/src/engine/mod.rs
++++ b/codex-rs/hooks/src/engine/mod.rs
+@@ -168,6 +168,7 @@ pub(crate) enum ConfiguredHandlerKind {
+ 
+ #[derive(Debug)]
+ pub(crate) struct HandlerRunResult {
++    pub empty_repl_cleanup: bool,
+     pub encrypted_context: Vec<crate::HookContextPayload>,
+     pub structured_content: Option<serde_json::Value>,
+     pub context_metadata: codex_protocol::models::ContentItemMetadata,
+diff --git a/codex-rs/hooks/src/events/compact.rs b/codex-rs/hooks/src/events/compact.rs
+index 2464ded..83a93c6 100644
+--- a/codex-rs/hooks/src/events/compact.rs
++++ b/codex-rs/hooks/src/events/compact.rs
+@@ -551,6 +551,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/interrupt_tests.rs b/codex-rs/hooks/src/events/interrupt_tests.rs
+index 815faf8..01e12f9 100644
+--- a/codex-rs/hooks/src/events/interrupt_tests.rs
++++ b/codex-rs/hooks/src/events/interrupt_tests.rs
+@@ -120,6 +120,7 @@ fn handler() -> ConfiguredHandler {
+ 
+ fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+     HandlerRunResult {
++        empty_repl_cleanup: false,
+         encrypted_context: Vec::new(),
+         structured_content: None,
+         context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/post_tool_use.rs b/codex-rs/hooks/src/events/post_tool_use.rs
+index d6ad3db..38274fe 100644
+--- a/codex-rs/hooks/src/events/post_tool_use.rs
++++ b/codex-rs/hooks/src/events/post_tool_use.rs
+@@ -647,6 +647,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/pre_tool_use.rs b/codex-rs/hooks/src/events/pre_tool_use.rs
+index 6086be7..45544bf 100644
+--- a/codex-rs/hooks/src/events/pre_tool_use.rs
++++ b/codex-rs/hooks/src/events/pre_tool_use.rs
+@@ -872,6 +872,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/session_end_tests.rs b/codex-rs/hooks/src/events/session_end_tests.rs
+index cb5aeed..99e151e 100644
+--- a/codex-rs/hooks/src/events/session_end_tests.rs
++++ b/codex-rs/hooks/src/events/session_end_tests.rs
+@@ -43,6 +43,7 @@ fn session_end_ignores_successful_output() {
+     let completed = parse_completed(
+         &handler(/*matcher*/ None),
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/session_start.rs b/codex-rs/hooks/src/events/session_start.rs
+index 017cc3b..618b4c0 100644
+--- a/codex-rs/hooks/src/events/session_start.rs
++++ b/codex-rs/hooks/src/events/session_start.rs
+@@ -602,6 +602,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/stop.rs b/codex-rs/hooks/src/events/stop.rs
+index 26f96e7..a329823 100644
+--- a/codex-rs/hooks/src/events/stop.rs
++++ b/codex-rs/hooks/src/events/stop.rs
+@@ -725,6 +725,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/hooks/src/events/user_prompt_submit.rs b/codex-rs/hooks/src/events/user_prompt_submit.rs
+index a0f6fb0..73bc842 100644
+--- a/codex-rs/hooks/src/events/user_prompt_submit.rs
++++ b/codex-rs/hooks/src/events/user_prompt_submit.rs
+@@ -527,6 +527,7 @@ mod tests {
+ 
+     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
+         HandlerRunResult {
++            empty_repl_cleanup: false,
+             encrypted_context: Vec::new(),
+             structured_content: None,
+             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
+diff --git a/codex-rs/protocol/src/protocol.rs b/codex-rs/protocol/src/protocol.rs
+index fbbd067..dff07ab 100644
+--- a/codex-rs/protocol/src/protocol.rs
++++ b/codex-rs/protocol/src/protocol.rs
+@@ -1914,6 +1914,11 @@ pub struct HookRunSummary {
+     #[schemars(skip)]
+     #[ts(skip)]
+     pub builtin: bool,
++    /// Internal evidence from the raw MCP result. Absence of evidence defaults to false.
++    #[serde(skip)]
++    #[schemars(skip)]
++    #[ts(skip)]
++    pub empty_repl_cleanup: bool,
+     pub id: String,
+     pub event_name: HookEventName,
+     pub handler_type: HookHandlerType,

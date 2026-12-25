@@ -1086,11 +1086,15 @@ async fn bundled_cleanup_hook_preserves_thread_memory_mode() -> Result<()> {
                 .features
                 .disable(Feature::ExecutorCapabilityDiscovery)
                 .expect("use legacy MCP for the local fixture");
-            enable_hooks_and_rmcp_server(
+            config
+                .features
+                .enable(Feature::CodexHooks)
+                .expect("enable hooks");
+            insert_rmcp_test_server(
                 config,
                 rmcp_test_server_bin,
                 AppToolApproval::Prompt,
-                /*prefix_mcp_tool_names*/ true,
+                codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             );
             let mut servers = config.mcp_servers.get().clone();
             let mut cleanup_server = servers.remove(RMCP_SERVER).expect("test MCP server");

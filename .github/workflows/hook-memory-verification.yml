@@ -67,15 +67,20 @@ jobs:
             @{ name = 'suite::hooks_mcp::bundled_cleanup_hook_preserves_thread_memory_mode'; proof = 'verified_bundled_cleanup_calls=1 memory_mode=enabled' },
             @{ name = 'suite::hooks_mcp::mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured'; proof = 'verified_external_context_memory_mode=polluted' }
           )
+          $failures = @()
           foreach ($case in $cases) {
             $testName = $case.name
             cargo test --locked -p codex-core --test all $testName -- --exact --nocapture 2>&1 | Tee-Object -Variable testLog | Write-Output
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $testExit = $LASTEXITCODE
             $logText = $testLog | Out-String -Width 4096
-            if (-not $logText.Contains('test result: ok. 1 passed; 0 failed; 0 ignored;')) {
-              throw "Expected one executed and passing integration test: $testName"
+            if ($testExit -ne 0) {
+              $failures += "Integration test failed: $testName (exit $testExit)"
+            } elseif (-not $logText.Contains('test result: ok. 1 passed; 0 failed; 0 ignored;')) {
+              $failures += "Expected one executed and passing integration test: $testName"
+            } elseif (-not $logText.Contains($case.proof)) {
+              $failures += "Missing proof that the SQLite assertion actually ran: $testName"
             }
-            if (-not $logText.Contains($case.proof)) {
-              throw "Missing proof that the SQLite assertion actually ran: $testName"
-            }
+          }
+          if ($failures.Count -gt 0) {
+            throw ($failures -join [Environment]::NewLine)
           }

@@ -1,0 +1,131 @@
+name: Check 70625 archive, symbols and fresh CLI sessions
+on:
+  push:
+    branches: ['verify/windows-70625-mcp-raw']
+    paths: ['.github/workflows/check-70625-package.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'lprati70/codex'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      ZIP_HASH: '886daf13358d6c73220ed0b021c1a5a36dc7cb43a5bd7bbbb8cb9898624db080'
+      BUILD_ID: '51806478001'
+      BUILD_COMMIT: '5669e82f48d04ef149625e6c66cf905973e4f421'
+      PROGRAM_HASH: '52a4be3d493b019013afb492861786c2dbd604ed2e32d6585828e3f448c5f7d4'
+    steps:
+      - name: Preserve source bytes on the disposable runner
+        run: git config --global core.autocrlf false
+      - name: Fetch the independent technical check only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          sparse-checkout: verification
+          persist-credentials: false
+      - name: Retrieve the exact artifact into an empty directory
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'test-cli') | Out-Null
+          $path = Join-Path $env:RUNNER_TEMP 'test-cli/bundle.zip'
+          gh api repos/lprati70/codex/actions/artifacts/17856839133/zip > $path
+          if ($LASTEXITCODE -ne 0) { throw 'Archive download failed' }
+          if ((Get-FileHash -LiteralPath $path).Hash -ne $env:ZIP_HASH) { throw 'Wrong artifact' }
+          $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'
+          if ((Get-FileHash -LiteralPath $program).Hash -ne $env:PROGRAM_HASH) { throw 'Unexpected probe' }
+      - name: Verify the entire package before starting any executable
+        working-directory: ${{ runner.temp }}/test-cli
+        shell: python
+        run: |
+          if not __debug__: raise RuntimeError("Assertions disabled")
+          from pathlib import Path
+          import hashlib, json, os, struct, uuid, zipfile, re
+          def require(ok, label):
+              if not ok:
+                  raise RuntimeError(label)
+          def digest(stream):
+              return hashlib.file_digest(stream, "sha256").hexdigest()
+          bundle=Path("bundle.zip")
+          with bundle.open("rb") as stream:
+              require(digest(stream)==os.environ["ZIP_HASH"], "Unexpected archive SHA-256")
+          print("verified_zip", os.environ["ZIP_HASH"])
+          bins={"codex","codex-code-mode-host","codex-exec-server","codex-responses-api-proxy","codex-windows-sandbox-setup","codex-windows-sandbox-service","codex-command-runner","codex-app-server"}
+          expected={name+".exe" for name in bins}|{"codex.pdb","LICENSE","NOTICE"}
+          with zipfile.ZipFile(bundle) as z:
+              require(len(z.infolist())==12 and set(z.namelist())==expected|{"manifest.json"}, "Unexpected members")
+              require(sum(i.file_size for i in z.infolist())<8*1024**3 and z.getinfo("manifest.json").file_size<100000, "Size cap")
+              m=json.loads(z.read("manifest.json").decode("utf-8-sig"))
+              assert m["base"]=="60f833706f78dd3b923817d27484e6c6b1d79684"
+              assert m["patchSha256"].lower()=="b487730e9f068111f16774b0b916910564228bb2426683aea533b3b130e58392"
+              assert m["patchedRustTree"]=="68b1fd0294522e13cfaf40c14ff756bb9a4c51ca"
+              assert m["normalizedLockSha256"].lower()=="865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
+              assert m["hookBlob"]=="1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2"
+              assert m["workflowCommit"]==os.environ["BUILD_COMMIT"] and str(m["run"])==os.environ["BUILD_ID"]
+              assert m["version"]=="codex-cli 0.180.0-alpha.5.1" and m["target"]=="x86_64-pc-windows-msvc"
+              assert len(m["files"])==11 and {x["name"] for x in m["files"]}==expected
+              for x in m["files"]:
+                  n=x["name"]
+                  assert z.getinfo(n).file_size==x["bytes"]
+                  with z.open(n) as stream:
+                      require(digest(stream)==x["sha256"].lower(), "Member integrity")
+                  print("checked",n,x["bytes"],x["sha256"])
+              for n in sorted(expected):
+                  z.extract(n)
+          print("checked_manifest",m["version"],"native_binaries",len(bins))
+          def fields(data,at,fmt):
+              return struct.unpack_from("<"+fmt,data,at)
+          def pe():
+              with open("codex.exe","rb") as f:
+                  h=f.read(16384)
+                  pos,=fields(h,60,"I")
+                  assert h[pos:pos+4]==b"PE\0\0"
+                  machine,n=fields(h,pos+4,"HH")
+                  assert machine==0x8664 and fields(h,pos+24,"H")== (523,)
+                  sections=pos+24+fields(h,pos+20,"H")[0]
+                  rva,size=fields(h,pos+24+112+6*8,"II")
+                  for i in range(n):
+                      start,length,raw=fields(h,sections+40*i+12,"III")
+                      if start<=rva and rva+size<=start+length:
+                          f.seek(raw+rva-start)
+                          debug=f.read(size)
+                          for k in range(0,size,28):
+                              typ,nb,_,ptr=fields(debug,k+12,"4I")
+                              if typ==2 and nb>=24:
+                                  f.seek(ptr)
+                                  x=f.read(24)
+                                  if x[:4]==b"RSDS":
+                                      return fields(x,4,"16sI")
+              raise ValueError("No x64 CodeView record")
+          def pdb():
+              with open("codex.pdb","rb") as f:
+                  h=f.read(56)
+                  assert h[:32]==b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+                  bs,_,blocks,size,_,addr=fields(h,32,"6I")
+                  assert bs in (512,1024,2048,4096,8192,16384,32768)
+                  def block(i):
+                      assert i<blocks
+                      f.seek(i*bs)
+                      return f.read(bs)
+                  def count(n):
+                      return (n+bs-1)//bs
+                  indices=fields(block(addr),0,str(count(size))+"I")
+                  table=b"".join(block(i) for i in indices)[:size]
+                  n,zero,one=fields(table,0,"III")
+                  assert n>=2 and 28<=one<0xffffffff
+                  offset=4*(1+n+(0 if zero==0xffffffff else count(zero)))
+                  info=block(fields(table,offset,"I")[0])
+                  return info[12:28],fields(info,8,"I")[0]
+          guid,age=pe()
+          assert guid!=bytes(16) and (guid,age)==pdb()
+          print("EXE and PDB match",uuid.UUID(bytes_le=guid),"Age",age)
+      - name: Run independent processes using an anonymous local provider
+        working-directory: ${{ runner.temp }}/test-cli
+        shell: pwsh
+        run: |
+          $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'
+          $exe = Join-Path $env:RUNNER_TEMP 'test-cli/codex.exe'
+          python -I -B $program $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime verification failed' }

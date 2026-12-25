@@ -210,10 +210,10 @@ index 242ad1b..dbd7fbb 100644
          event_name: handler.event_name,
          handler_type: handler.handler_type(),
 diff --git a/codex-rs/hooks/src/engine/mcp_runner.rs b/codex-rs/hooks/src/engine/mcp_runner.rs
-index 498e1ff..17c1856 100644
+index 498e1ff..41b1093 100644
 --- a/codex-rs/hooks/src/engine/mcp_runner.rs
 +++ b/codex-rs/hooks/src/engine/mcp_runner.rs
-@@ -23,6 +23,20 @@ use crate::mcp::HookMcpExecutor;
+@@ -23,6 +23,36 @@ use crate::mcp::HookMcpExecutor;
  // The memory producer bounds the decrypted tokens. The runner can only bound the ciphertext.
  const MAX_ENCRYPTED_CONTEXT_BYTES: usize = 40_000;
  
@@ -225,16 +225,32 @@ index 498e1ff..17c1856 100644
 +    bundled_repl_cleanup: bool,
 +    result: &codex_protocol::mcp::CallToolResult,
 +) -> bool {
-+    bundled_repl_cleanup
-+        && result.is_error != Some(true)
-+        && result.content.is_empty()
-+        && result.structured_content.is_none()
++    if !bundled_repl_cleanup || result.is_error == Some(true) || result.structured_content.is_some()
++    {
++        return false;
++    }
++    // A dormant REPL returns no blocks. The active bundled servers instead
++    // acknowledge turn_ended with exactly one unannotated text block, "{}".
++    // Never generalize the exception to parsed JSON, other text or annotations.
++    match result.content.as_slice() {
++        [] => true,
++        [block] => {
++            result.is_error == Some(false)
++                && result.meta.is_none()
++                && block.as_object().is_some_and(|fields| {
++                    fields.len() == 2
++                        && fields.get("type").and_then(Value::as_str) == Some("text")
++                        && fields.get("text").and_then(Value::as_str) == Some("{}")
++                })
++        }
++        _ => false,
++    }
 +}
 +
  /// Expands an MCP argument template against this hook event and invokes the configured tool.
  #[tracing::instrument(
      name = "codex.hooks.mcp_tool",
-@@ -47,6 +61,8 @@ pub(crate) async fn run_mcp_tool(
+@@ -47,6 +77,8 @@ pub(crate) async fn run_mcp_tool(
      let started = Instant::now();
      let timeout_started = tokio::time::Instant::now();
      let duration = Duration::from_secs(handler.timeout_sec);
@@ -243,7 +259,7 @@ index 498e1ff..17c1856 100644
      let result = async {
          if let Some(trust) = &handler.plugin_trust {
              tokio::time::timeout(duration, trust.verify())
-@@ -81,9 +97,7 @@ pub(crate) async fn run_mcp_tool(
+@@ -81,9 +113,7 @@ pub(crate) async fn run_mcp_tool(
          }
          let output = executor
              .execute(HookMcpCall {
@@ -254,7 +270,7 @@ index 498e1ff..17c1856 100644
                  expected_app_connector_id: match &handler.kind {
                      ConfiguredHandlerKind::McpTool {
                          expected_app_connector_id,
-@@ -144,6 +158,9 @@ pub(crate) async fn run_mcp_tool(
+@@ -144,6 +174,9 @@ pub(crate) async fn run_mcp_tool(
              output.result.is_error != Some(true),
              "MCP tool returned an error: {stdout}"
          );
@@ -264,7 +280,7 @@ index 498e1ff..17c1856 100644
          Ok((
              stdout,
              encrypted_context,
-@@ -173,6 +190,7 @@ pub(crate) async fn run_mcp_tool(
+@@ -173,6 +206,7 @@ pub(crate) async fn run_mcp_tool(
              ),
          };
      HandlerRunResult {
@@ -273,7 +289,7 @@ index 498e1ff..17c1856 100644
          structured_content,
          context_metadata: ContentItemMetadata::tool(source_tool_namespace.map(Into::into)),
 diff --git a/codex-rs/hooks/src/engine/mcp_runner_tests.rs b/codex-rs/hooks/src/engine/mcp_runner_tests.rs
-index e5bc98a..a00de20 100644
+index e5bc98a..2d89b00 100644
 --- a/codex-rs/hooks/src/engine/mcp_runner_tests.rs
 +++ b/codex-rs/hooks/src/engine/mcp_runner_tests.rs
 @@ -10,6 +10,8 @@ use serde_json::Value;
@@ -285,7 +301,7 @@ index e5bc98a..a00de20 100644
  use super::run_mcp_tool;
  use crate::engine::ConfiguredHandler;
  use crate::engine::ConfiguredHandlerKind;
-@@ -154,3 +156,36 @@ async fn mcp_tool_results_use_command_hook_output_contract() {
+@@ -154,3 +156,59 @@ async fn mcp_tool_results_use_command_hook_output_contract() {
          }]
      );
  }
@@ -312,11 +328,34 @@ index e5bc98a..a00de20 100644
 +    result.structured_content = Some(json!({}));
 +    assert!(!is_empty_repl_cleanup(true, &result));
 +    result.structured_content = None;
++    let ack = json!({"type": "text", "text": "{}"});
++    result.content = vec![ack.clone()];
++    assert!(is_empty_repl_cleanup(true, &result));
++    assert!(!is_empty_repl_cleanup(false, &result));
++    result.is_error = None;
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.is_error = Some(true);
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.is_error = Some(false);
++    result.structured_content = Some(json!({}));
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.structured_content = None;
++    result.meta = Some(json!({"extra": true}));
++    assert!(!is_empty_repl_cleanup(true, &result));
++    result.meta = None;
++    result.content.push(ack);
++    assert!(!is_empty_repl_cleanup(true, &result));
 +    for block in [
 +        json!({"type": "image", "data": "AA==", "mimeType": "image/png"}),
 +        json!({"type": "text", "text": ""}),
 +        json!({"type": "text", "text": "   "}),
-+        json!({"type": "text", "text": "{}"}),
++        json!({"type": "text", "text": " {}"}),
++        json!({"type": "text", "text": "{ }"}),
++        json!({"type": "text", "text": "[]"}),
++        json!({"type": "text", "text": "{\"extra\":true}"}),
++        json!({"type": "text", "text": "{}", "annotations": {}}),
++        json!({"type": "text", "text": "{}", "_meta": {}}),
++        json!({"type": "image", "text": "{}"}),
 +    ] {
 +        result.content = vec![block];
 +        assert!(!is_empty_repl_cleanup(true, &result));

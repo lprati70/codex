@@ -1,0 +1,126 @@
+name: Build isolated Windows runtime candidate fast
+
+on:
+  push:
+    branches:
+      - local-runtime/hook-memory-filter-v0.180.0-alpha.5.1-fast
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-candidate:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      RUST_MIN_STACK: "16777216"
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: codex-rs
+    steps:
+      - name: Enable Windows Git long paths
+        working-directory: .
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Verify the exact patched source and normalize only workspace lock versions
+        run: |
+          $blob = git rev-parse HEAD:codex-rs/core/src/hook_runtime.rs
+          if ($blob -ne '518eff8f4463a528d4559e70eca210607bb2747c') {
+            throw 'Unexpected production hook runtime source blob'
+          }
+          @'
+          import hashlib
+          import pathlib
+          import tomllib
+          path = pathlib.Path("Cargo.lock")
+          original = path.read_text(encoding="utf-8")
+          manifest = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = manifest["workspace"]["package"]["version"]
+          assert version == "0.180.0-alpha.5.1"
+          before = tomllib.loads(original)["package"]
+          locals_before = [p for p in before if "source" not in p]
+          assert len(locals_before) == 182
+          assert all(p["version"] == "0.0.0" for p in locals_before)
+          blocks = original.split("\n[[package]]\n")
+          updated = [blocks[0]]
+          changed = 0
+          for block in blocks[1:]:
+              package = tomllib.loads("[[package]]\n" + block)["package"][0]
+              if "source" not in package:
+                  assert block.count('version = "0.0.0"') == 1
+                  block = block.replace('version = "0.0.0"', f'version = "{version}"', 1)
+                  changed += 1
+              updated.append(block)
+          normalized = "\n[[package]]\n".join(updated)
+          after = tomllib.loads(normalized)["package"]
+          assert changed == 182
+          assert [p for p in before if "source" in p] == [p for p in after if "source" in p]
+          local_expected = [dict(p, version=version) for p in locals_before]
+          assert local_expected == [p for p in after if "source" not in p]
+          path.write_text(normalized, encoding="utf-8", newline="\n")
+          print("Normalized workspace package versions:", changed)
+          print("External package records unchanged:", len([p for p in before if "source" in p]))
+          print("Normalized lock SHA-256:", hashlib.sha256(path.read_bytes()).hexdigest())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustfmt --edition 2024 --check core/src/hook_runtime.rs
+      - name: Configure isolated build directory
+        run: |
+          $targetDir = Join-Path $env:RUNNER_TEMP 'ct'
+          "CARGO_TARGET_DIR=$targetDir" >> $env:GITHUB_ENV
+          "STABLE_GIT_COMMIT=$env:GITHUB_SHA" >> $env:GITHUB_ENV
+          rustc --version
+          cargo --version
+      - name: Compile the candidate native CLI
+        run: cargo build --locked --target x86_64-pc-windows-msvc --bin codex
+      - name: Check executable and record provenance
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/codex.exe'
+          $candidate = Join-Path $env:RUNNER_TEMP 'codex-hook-runtime'
+          New-Item -ItemType Directory -Path $candidate -Force | Out-Null
+          $isolatedHome = Join-Path $env:RUNNER_TEMP 'codex-version-check'
+          New-Item -ItemType Directory -Path $isolatedHome -Force | Out-Null
+          $env:CODEX_HOME = $isolatedHome
+          $version = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'codex-cli 0.180.0-alpha.5.1') { throw "Unexpected candidate version: $version" }
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $candidate 'codex.exe')
+          $hash = (Get-FileHash -LiteralPath (Join-Path $candidate 'codex.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          [ordered]@{
+            version = $version
+            target = 'x86_64-pc-windows-msvc'
+            source_tag = 'rust-v0.180.0-alpha.5.1'
+            tag_commit = '60f833706f78dd3b923817d27484e6c6b1d79684'
+            build_commit = $env:GITHUB_SHA
+            hook_runtime_blob = '518eff8f4463a528d4559e70eca210607bb2747c'
+            profile = 'dev, debug=0, opt-level=0'
+            workspace_lock_sha256 = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant()
+            codex_exe_sha256 = $hash
+            bytes = (Get-Item -LiteralPath (Join-Path $candidate 'codex.exe')).Length
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $candidate 'build-provenance.json') -Encoding utf8
+          Get-Content -LiteralPath (Join-Path $candidate 'build-provenance.json')
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: isolated-codex-hook-runtime-fast-0.180.0-alpha.5.1-windows-x64
+          path: ${{ runner.temp }}/codex-hook-runtime
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 1

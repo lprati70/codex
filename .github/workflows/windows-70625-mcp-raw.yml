@@ -18,6 +18,7 @@ jobs:
       SOURCE_COMMIT: 60f833706f78dd3b923817d27484e6c6b1d79684
       HOOK_BLOB: 1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2
       TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: never
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -64,6 +65,30 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ env.TARGET }}
+      - name: Align only the version numbers of the 182 local packages with the tag
+        working-directory: codex-rs
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, tomllib
+          p = Path("Cargo.lock")
+          data = p.read_bytes()
+          assert hashlib.sha256(data).hexdigest() == "169a68a2814a9c7a7c19991fc332e6d9aecb7bcaf1ebfe19eb201b1506940c62"
+          version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
+          assert version == "0.180.0-alpha.5.1"
+          old = tomllib.loads(data.decode())["package"]
+          assert sum("source" not in p for p in old) == 182
+          assert sum("source" in p for p in old) == 1350
+          expected = [dict(p, version=version) if "source" not in p else p for p in old]
+          updated = data.replace(b'version = "0.0.0"', b'version = "' + version.encode() + b'"')
+          assert tomllib.loads(updated.decode())["package"] == expected
+          assert hashlib.sha256(updated).hexdigest() == "865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
+          p.write_bytes(updated)
+          print("checked_lock=" + hashlib.sha256(p.read_bytes()).hexdigest() + " internal=182 external_unchanged=1350")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Lock mismatch' }
+          git add -- Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Lock staging failed' }
       - name: Build CLI, app server and six companion binaries
         working-directory: codex-rs
         run: |
@@ -106,6 +131,7 @@ jobs:
             base=$env:SOURCE_COMMIT
             patchedRustTree=$env:EXPECTED_TREE
             patchSha256=$env:PATCH_HASH
+            normalizedLockSha256=(Get-FileHash -LiteralPath 'Cargo.lock').Hash
             hookBlob=$env:HOOK_BLOB
             workflowCommit=$env:GITHUB_SHA
             run=$env:GITHUB_RUN_ID
@@ -126,7 +152,7 @@ jobs:
           retention-days: 1
           compression-level: 1
 
-      - name: Run native parser and classification unit tests and require each new test
+      - name: Run native MCP and classification unit tests and require each new test
         working-directory: codex-rs
         run: |
           $checks = @(

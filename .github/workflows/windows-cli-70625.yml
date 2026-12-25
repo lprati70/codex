@@ -1,0 +1,109 @@
+name: Windows x64 CLI candidate for 70625
+on:
+  push:
+    branches: ['verify/windows-cli-70625']
+    paths: ['.github/workflows/windows-cli-70625.yml']
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'lprati70/codex'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_COMMIT: c9440b5d3f864bbe7739d929ebda3b9c0cf380fc
+      HOOK_BLOB: 518eff8f4463a528d4559e70eca210607bb2747c
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      RUST_MIN_STACK: '16777216'
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    steps:
+      - name: Support long paths on the temporary runner
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Verify the production source
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_COMMIT) { throw 'Wrong commit' }
+          if ((git rev-parse HEAD:codex-rs/core/src/hook_runtime.rs) -ne $env:HOOK_BLOB) { throw 'Wrong hook source' }
+          git diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Source is not clean' }
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP ct)" >> $env:GITHUB_ENV
+          "STABLE_GIT_COMMIT=$env:SOURCE_COMMIT" >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ env.TARGET }}
+      - name: Build unmodified CLI and companion binaries for synthetic tests
+        working-directory: codex-rs
+        run: |
+          $rust = rustc --version --verbose
+          if ($LASTEXITCODE -ne 0 -or $rust -notcontains 'release: 1.99.1' -or $rust -notcontains "host: $env:TARGET") { throw 'Unexpected compiler' }
+          $rust
+          $bins = @('codex','codex-code-mode-host','codex-exec-server','codex-responses-api-proxy','codex-windows-sandbox-setup','codex-windows-sandbox-service','codex-command-runner','codex-app-server')
+          $options = @('build','--locked','--target',$env:TARGET)
+          foreach ($bin in $bins) { $options += @('--bin',$bin) }
+          foreach ($crate in @('codex-core','codex-protocol','codex-cli')) {
+            $options += @('--config',"profile.dev.package.$crate.debug=2")
+          }
+          cargo @options
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+          git diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked files changed' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'candidate')
+          foreach ($bin in $bins) {
+            $file = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/debug/$bin.exe"
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $bin" }
+            Copy-Item -LiteralPath $file -Destination $out.FullName
+          }
+          $symbols = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/debug/codex.pdb"
+          if (!(Test-Path -LiteralPath $symbols -PathType Leaf)) { throw 'Missing CLI symbols' }
+          Copy-Item -LiteralPath $symbols -Destination $out.FullName
+          Copy-Item -LiteralPath '../LICENSE','../NOTICE' -Destination $out.FullName
+          $env:CODEX_HOME = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'smoke')).FullName
+          $exe = Join-Path $out.FullName 'codex.exe'
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Unable to read version' }
+          $helpText = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or !($helpText -match '--no-daemon')) { throw 'Missing standalone TUI option' }
+          $serverHelp = & $exe app-server --help
+          if ($LASTEXITCODE -ne 0 -or !($serverHelp -match '--listen')) { throw 'Missing server transport' }
+          $hashes = Get-ChildItem -LiteralPath $out.FullName -File | Sort-Object Name | ForEach-Object {
+            [ordered]@{ name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+          }
+          $report = [ordered]@{
+            status='Unofficial unsigned test build. Version and help only. Memory behavior untested.'
+            source=$env:SOURCE_COMMIT
+            hookBlob=$env:HOOK_BLOB
+            workflowCommit=$env:GITHUB_SHA
+            run=$env:GITHUB_RUN_ID
+            target=$env:TARGET
+            profile='dev'
+            compiler=$rust
+            version=$version
+            files=$hashes
+          } | ConvertTo-Json -Depth 5
+          $report | Set-Content -Encoding utf8 -LiteralPath (Join-Path $out.FullName 'manifest.json')
+          $report
+      - name: Retain only the test bundle for one day
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-70625-unsigned-windows-x64
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1

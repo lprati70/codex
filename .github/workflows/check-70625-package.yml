@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     env:
-      ZIP_HASH: '886daf13358d6c73220ed0b021c1a5a36dc7cb43a5bd7bbbb8cb9898624db080'
-      BUILD_ID: '51806478001'
-      BUILD_COMMIT: '5669e82f48d04ef149625e6c66cf905973e4f421'
+      ZIP_HASH: '49c98edee47f6d81cd3705e58966b916a7dc56590b6a4cbc159d053e5dc86d23'
+      BUILD_ID: '51817423523'
+      BUILD_COMMIT: 'a50046db4177b6a5e5503762336ae5cb0570de17'
       PROGRAM_HASH: '52a4be3d493b019013afb492861786c2dbd604ed2e32d6585828e3f448c5f7d4'
     steps:
       - name: Preserve source bytes on the disposable runner
@@ -31,7 +31,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'test-cli') | Out-Null
           $path = Join-Path $env:RUNNER_TEMP 'test-cli/bundle.zip'
-          gh api repos/lprati70/codex/actions/artifacts/17856839133/zip > $path
+          gh api repos/lprati70/codex/actions/artifacts/17861807212/zip > $path
           if ($LASTEXITCODE -ne 0) { throw 'Archive download failed' }
           if ((Get-FileHash -LiteralPath $path).Hash -ne $env:ZIP_HASH) { throw 'Wrong artifact' }
           $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'
@@ -59,8 +59,8 @@ jobs:
               require(sum(i.file_size for i in z.infolist())<8*1024**3 and z.getinfo("manifest.json").file_size<100000, "Size cap")
               m=json.loads(z.read("manifest.json").decode("utf-8-sig"))
               assert m["base"]=="60f833706f78dd3b923817d27484e6c6b1d79684"
-              assert m["patchSha256"].lower()=="b487730e9f068111f16774b0b916910564228bb2426683aea533b3b130e58392"
-              assert m["patchedRustTree"]=="68b1fd0294522e13cfaf40c14ff756bb9a4c51ca"
+              assert m["patchSha256"].lower()=="bb0a86a795d52fa081bc075c42e1deb6e382af38b5f1b7a67f4679db52fbd039"
+              assert m["patchedRustTree"]=="b8b559b25c9b9658593c0d43bc5437b7069981dc"
               assert m["normalizedLockSha256"].lower()=="865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
               assert m["hookBlob"]=="1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2"
               assert m["workflowCommit"]==os.environ["BUILD_COMMIT"] and str(m["run"])==os.environ["BUILD_ID"]

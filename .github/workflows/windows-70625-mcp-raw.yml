@@ -1,3 +1,4 @@
+# Fresh isolated Windows validation on 2026-12-30 after the stalled rerun.
 name: Windows x64 CLI and native regression checks for 70625
 on:
   push:

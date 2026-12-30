@@ -1,4 +1,4 @@
-name: Check 70625 archive, symbols and fresh CLI sessions
+name: Isolated graphical Desktop check 70625
 on:
   push:
     branches: ['verify/windows-70625-mcp-raw']
@@ -10,13 +10,26 @@ jobs:
   verify:
     if: github.repository == 'lprati70/codex'
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 22
     env:
       ZIP_HASH: 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41'
       BUILD_ID: '52790777746'
       BUILD_COMMIT: '833e441d6436f3a9b794f7254a85ee027460999b'
       PROGRAM_HASH: '52a4be3d493b019013afb492861786c2dbd604ed2e32d6585828e3f448c5f7d4'
     steps:
+      - name: Confirm a fresh interactive Windows development VM
+        shell: powershell
+        run: |
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'lprati70/codex' -or $env:USERNAME -ine 'runneradmin') { throw 'Expected the disposable GitHub runner' }
+          $session = (Get-Process -Id $PID).SessionId
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "GUI_PREFLIGHT edition=$($os.Caption) build=$($os.BuildNumber) session=$session interactive=$([Environment]::UserInteractive)"
+          Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Name,Id,SessionId | Format-Table
+          if ($session -eq 0 -or ![Environment]::UserInteractive) { throw 'No interactive GUI desktop in this runner session' }
+          Get-Command Add-AppxPackage,Add-AppxProvisionedPackage,Get-AppxPackage,New-NetFirewallRule | Select-Object Name,Source | Format-Table
+          if ((Test-Path -LiteralPath 'C:\Collaudo') -or (Test-Path -LiteralPath 'C:\Prova') -or (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.codex'))) { throw 'Expected fresh test directories' }
+          New-Item -ItemType Directory -Path 'C:\Collaudo','C:\Prova' | Out-Null
+          @{repository=$env:GITHUB_REPOSITORY;run=$env:GITHUB_RUN_ID;env=$env:RUNNER_ENVIRONMENT} | ConvertTo-Json -Compress | Set-Content -LiteralPath 'C:\Collaudo\runner-70625.json' -Encoding UTF8
       - name: Preserve source bytes on the disposable runner
         run: git config --global core.autocrlf false
       - name: Fetch the independent technical check only
@@ -121,11 +134,868 @@ jobs:
           guid,age=pe()
           assert guid!=bytes(16) and (guid,age)==pdb()
           print("EXE and PDB match",uuid.UUID(bytes_le=guid),"Age",age)
-      - name: Run independent processes using an anonymous local provider
-        working-directory: ${{ runner.temp }}/test-cli
+      - name: Download the exact official signed media
         shell: pwsh
         run: |
-          $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'
-          $exe = Join-Path $env:RUNNER_TEMP 'test-cli/codex.exe'
-          python -I -B $program $exe
-          if ($LASTEXITCODE -ne 0) { throw 'Runtime verification failed' }
+          $media = Join-Path $env:RUNNER_TEMP '70625-media'
+          New-Item -ItemType Directory -Path $media | Out-Null
+          $items = @(
+            @('https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix','ChatGPT.msix','616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4'),
+            @('https://persistent.oaistatic.com/codex-app-prod/ChatGPT-License.xml','ChatGPT-License.xml','c26569dbc30c1f630d49a9bd305b6496b1a467319f495b21d1fc7919d3c0481a'),
+            @('https://github.com/openai/codex/releases/download/rust-v0.180.0-alpha.5.1/codex-package-x86_64-pc-windows-msvc.tar.gz','codex-package.tar.gz','11bf48eac730f1aea1b4d6f32834492ea61cd7d05c4d0be763fa844d8e573c03')
+          )
+          foreach ($item in $items) {
+            $target = Join-Path $media $item[1]
+            curl.exe --fail --location --silent --show-error --retry 2 --retry-delay 1 --max-time 300 --output $target $item[0]
+            if ($LASTEXITCODE -ne 0) { throw "Official download failed: $($item[1])" }
+            $actual = (Get-FileHash -LiteralPath $target).Hash
+            Write-Host "OFFICIAL_MEDIA $($item[1]) bytes=$((Get-Item -LiteralPath $target).Length) SHA256=$actual"
+            if ($actual -ine $item[2]) { throw "Official download no longer matches pinned media: $($item[1])" }
+          }
+      - name: Stage readable test material 1
+        shell: pwsh
+        run: |
+          $part = @'
+          'use strict';
+          const fs = require('node:fs'),path=require('node:path'),os=require('node:os');
+          const {spawn}=require('node:child_process'),http=require('node:http');
+          const {createInterface}=require('node:readline');
+          const cmd=process.argv[2]||'probe';
+          if(os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json'))process.exit(201);
+          const home=path.join(os.homedir(),'.codex'),cwd='C:\\Collaudo\\Neutra';
+          const res=path.resolve(path.dirname(process.execPath),'..','..');
+          const official=path.join(res,'codex.exe');
+          if(process.env.CODEX_HOME && path.normalize(process.env.CODEX_HOME)!==home)process.exit(202);
+          if(!fs.existsSync(official)||fs.existsSync(path.join(home,'auth.json')))process.exit(203);
+          const testfile=path.join(os.homedir(),'Dato.txt');
+          const external=cmd==='external';
+          const labval='LAB_'+require('node:crypto').randomBytes(12).toString('hex');
+          const appPath=process.argv[3]==='candidate'?String.raw`C:\Collaudo\Build\codex.exe`:official;
+          const proofPath=path.join(os.homedir(),'check-session.json');
+          function mode(id){
+           const db=new (require('node:sqlite').DatabaseSync)(path.join(home,'state_5.sqlite'),{readOnly:true});
+           try {
+             const v=db.prepare('SELECT memory_mode FROM threads WHERE id=?').get(id)?.memory_mode;
+             return v==='enabled'?1:v==='polluted'?2:3;
+           }finally{db.close()}
+          }
+          if(cmd==='setup'){
+           fs.mkdirSync(cwd,{recursive:true});
+           fs.mkdirSync(home,{recursive:true});
+           const source=path.join(__dirname,'Sessione.toml'),dest=path.join(home,'config.toml');
+           if(fs.existsSync(dest))fs.copyFileSync(dest,path.join(home,'before.toml'),fs.constants.COPYFILE_EXCL);
+           fs.copyFileSync(source,dest);
+           process.exit(fs.readFileSync(source).equals(fs.readFileSync(dest))?63:226);
+          }
+          const file=path.join(cwd,'..','result.json');
+          if(cmd==='read'){
+           const r=JSON.parse(fs.readFileSync(file,'utf8'));
+           const fields=process.argv.slice(3);
+           let n=0;
+           for(const f of fields){
+            const value=r[f];
+            if(!Number.isInteger(value)||value<0||value>9)process.exit(209);
+            n=n*10+value;
+           }
+           process.exit(10000000+n);
+          }
+          const stats={added:0,current:0,ok:0,problem:0,missing:0,denied:0,permissions:0,other:0,phase:0,account:0,provider:0,settings:0,plugins:0,installed:0,errors:0,ready:0,turn:0,reply:0,tools:0,calls:0,version:0};
+          function save(){fs.writeFileSync(file,JSON.stringify(stats))}
+          function finish(code){save(); if(child)child.stdin.end(); if(server)server.close();setTimeout(()=>process.exit(code),450)}
+          let child,server,seq=0,waiting=new Map(),turnDone,completed=new Promise(resolve=>{turnDone=resolve});
+          function post(obj){child.stdin.write(JSON.stringify(obj)+'\n')}
+          function call(method,params){
+           return new Promise((resolve,reject)=>{
+            const id=++seq;waiting.set(id,{resolve,reject});post({id,method,params});
+           })
+          }
+          function receive(line){
+           const obj=JSON.parse(line);
+           if(obj.id!==undefined&&obj.method){post({id:obj.id,error:{code:-32601,message:'No interactive operations in isolated testing'}});return}
+           if(obj.id!==undefined){
+            const p=waiting.get(obj.id);if(!p)return;waiting.delete(obj.id);
+            if(obj.error)p.reject(new Error(obj.error.message));else p.resolve(obj.result);
+           }else if(obj.method==='turn/completed'){stats.turn=obj.params.turn.status==='completed'?1:2;turnDone()}
+           else if(obj.method==='item/completed'){
+            const it=obj.params.item;
+            if(it.type==='mcpToolCall'&&it.server==='lab'&&it.tool==='read_sample'&&it.status==='completed'&&JSON.stringify(it.result).includes(labval))stats.hit=1;
+            if(it.type==='agentMessage'&&it.text.trim()==='15')stats.reply=1;
+            else if(it.type!=='userMessage'&&it.type!=='agentMessage'&&it.type!=='reasoning')stats.tools++;
+           }
+          }
+          const target=['browser','chrome','computer-use','unified-computer-use'].map(n=>n+'@openai-bundled');
+          async function inventory(){
+           const list=await call('plugin/installed',{cwds:[cwd]});
+           if(!Array.isArray(list.marketplaces))throw Error('catalog');
+           stats.errors=(list.marketplaceLoadErrors||[]).length;
+           const all=list.marketplaces.flatMap(m=>m.plugins||[]);
+           const selected=target.map(id=>all.find(p=>p.id===id&&p.installed)).filter(Boolean);
+           stats.installed=selected.length;
+           stats.plugins=selected.filter(p=>p.enabled).length;
+           stats.version=selected.filter(p=>p.localVersion==='26.1218.102019').length;
+          }
+          async function main(){
+           save();
+           let exe=appPath;
+           if(exe!==official){
+             const h=require('node:crypto').createHash('sha256');for await(const chunk of fs.createReadStream(exe))h.update(chunk);
+             if(h.digest('hex')!==fs.readFileSync(path.join(__dirname,'Codex.sha256'),'ascii').trim().toLowerCase())return finish(213);
+           }
+           stats.candidate=Number(exe!==official);
+           stats.hit=0;stats.converted=0;stats.before=0;
+           if(external)fs.writeFileSync(testfile,labval,'ascii');
+           stats.phase=1;
+           child=spawn(exe,['app-server','--listen','stdio://'],{cwd,windowsHide:true,env:{...process.env,CODEX_HOME:home},stdio:['pipe','pipe','ignore']});
+           child.on('error',()=>finish(210));child.stdin.on('error',()=>{});
+           createInterface({input:child.stdout}).on('line',receive);
+           await call('initialize',{clientInfo:{name:'isolated_lab',title:'Isolated test',version:'1.0.0'},capabilities:{experimentalApi:true}});
+           post({method:'initialized'});stats.phase=2;
+           const acct=await call('account/read',{refreshToken:false});
+           if(acct.account!==null||acct.requiresOpenaiAuth!==false)return finish(212);
+           stats.account=1;stats.phase=3;
+           const conf=await call('config/read',{cwd,includeLayers:false,excludeOrigins:true});
+           const c=conf.config;
+           if(c.model_provider!=='isolated')return finish(213);
+           stats.provider=1;
+           stats.settings=[c.features?.memories,c.memories?.generate_memories,c.memories?.use_memories,c.memories?.disable_on_external_context].filter(x=>x===true).length;
+           stats.phase=4;await inventory();save();
+           const {guard,stage,cat}=require('./Origine.cjs');guard();
+           if(cmd==='catalog')return finish(64);
+           if(cmd!=='install'||exe!==official)throw Error('wrong command');
+           function failure(e){
+            if(/reserved/i.test(e.message))stats.denied++;
+            else if(/authentication|credentials|sign.in|requires.*account|permission/i.test(e.message))stats.permissions++;
+            else if(/not found|does not exist|not installed|missing|no such file/i.test(e.message))stats.missing++;
+            else stats.other++;
+           }
+           const marketplacePath=path.join(stage,cat);
+           if(stats.installed!==0||stats.errors!==0)throw Error('prior');
+           try{
+            const catalog=await call('marketplace/add',{source:stage});
+            if(catalog.marketplaceName!=='openai-bundled')throw Error('name');
+            stats.added=1;stats.current=Number(catalog.alreadyAdded);
+           }catch(e){failure(e);return finish(81)}
+           stats.phase=5;save();
+           for(const id of target){
+            const pluginName=id.split('@')[0];
+            try{
+             const response=await call('plugin/install',{pluginName,marketplacePath});
+             if(!Array.isArray(response.appsNeedingAuth)||response.appsNeedingAuth.length){stats.problem++;break}
+             stats.ok++;
+            }catch(e){failure(e);break}
+           }
+           await inventory();stats.phase=6;
+           finish(stats.ok===4&&!stats.problem?68:82);
+          }
+          setTimeout(()=>finish(230+stats.phase),65000);
+          main().catch(()=>finish(220+stats.phase));
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Catalogo.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          'use strict';
+          const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
+          const home=path.join(os.homedir(),'.codex'),resources=path.resolve(path.dirname(process.execPath),'..','..');
+          const expected=require('./Verifiche.json'),plugins=Object.keys(expected.plugins);
+          function requireMatch(b,n){if(!b)throw Error(String(n))}
+          function guard(){
+           requireMatch(os.userInfo().username.toLowerCase()==='runneradmin'&&fs.existsSync('C:\\Collaudo\\runner-70625.json'),120);
+           requireMatch(resources.toLowerCase()==='c:\\program files\\windowsapps\\openai.codex_26.1218.14179.0_x64__2p2nqsd0c76g0\\app\\resources'&&!fs.existsSync(path.join(home,'auth.json')),121);
+          }
+          const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+          function files(base,partial=''){
+           let result=[];
+           for(const a of fs.readdirSync(path.join(base,partial),{withFileTypes:true})){
+            requireMatch(!a.isSymbolicLink()&&(a.isFile()||a.isDirectory()),122);
+            const rel=partial?partial+'/'+a.name:a.name;
+            if(a.isDirectory())result.push(...files(base,rel));
+            else result.push(rel+' '+sha(fs.readFileSync(path.join(base,rel))));
+           }
+           return result.sort();
+          }
+          function verify(root,name,code){
+           const f=files(root);
+           requireMatch(f.length===expected.plugins[name].count&&sha(f.join('\n')+'\n')===expected.plugins[name].sha,code);
+           const m=JSON.parse(fs.readFileSync(path.join(root,'.codex-plugin','plugin.json'),'utf8'));
+           requireMatch(m.name===name&&m.version==='26.1218.102019',code+1);
+           for(const event of ['Stop','SubagentStop','Interrupt']){
+            const groups=m.hooks.hooks[event],hook=groups[0].hooks[0];
+            requireMatch(groups.length===1&&groups[0].hooks.length===1&&hook.type==='mcp_tool'&&hook.tool==='turn_ended'&&hook.server===(name==='unified-computer-use'?'cua_repl':'node_repl'),code+2);
+           }
+          }
+          const origin=path.join(resources,'plugins','openai-bundled');
+          const stage=path.join(home,'.tmp','bundled-marketplaces','openai-bundled');
+          const cat=path.join('.agents','plugins','marketplace.json');
+          function verifyCatalog(folder){
+           const raw=fs.readFileSync(path.join(folder,cat));
+           requireMatch(sha(raw)===expected.catalog,124);
+           const m=JSON.parse(raw);
+           requireMatch(m.name==='openai-bundled'&&plugins.every(n=>m.plugins.filter(p=>p.name===n&&p.source.source==='local'&&p.source.path==='./plugins/'+n&&p.policy.installation==='AVAILABLE').length===1),125);
+           for(const name of plugins)verify(path.join(folder,'plugins',name),name,126);
+          }
+          function prepare(){
+           guard();
+           requireMatch(fs.existsSync(path.join(home,'config.toml'))&&!fs.existsSync(stage),129);
+           verifyCatalog(origin);
+           const a=files(origin);
+           fs.cpSync(origin,stage,{recursive:true,force:false,errorOnExist:true});
+           verifyCatalog(stage);
+           requireMatch(JSON.stringify(files(stage))===JSON.stringify(a),130);
+           return 78;
+          }
+          function runtime(){
+           guard();
+           for(const [name,digest] of Object.entries(expected.runtime)){
+            requireMatch(sha(fs.readFileSync(path.join(resources,name)))===digest,131);
+           }
+           return 79;
+          }
+          function cache(){
+           guard();verifyCatalog(stage);
+           for(const name of plugins){
+            const dir=path.join(home,'plugins','cache','openai-bundled',name);
+            requireMatch(fs.existsSync(dir),132);
+            const vs=fs.readdirSync(dir,{withFileTypes:true}).filter(x=>x.isDirectory());
+            requireMatch(vs.length===1&&!vs[0].isSymbolicLink()&&vs[0].name==='26.1218.102019',133);
+            verify(path.join(dir,vs[0].name),name,134);
+           }
+           return 80;
+          }
+          module.exports={guard,cache,stage,cat};
+          if(require.main===module){
+           try{process.exit(({prepare,runtime,cache})[process.argv[2]]())}catch(e){process.exit(Number(e.message)||({ENOENT:160,EACCES:161,EEXIST:162,EPERM:163})[e.code]||169)}
+          }
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Origine.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          'use strict';
+          const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+          const {spawn}=require('node:child_process'),{createInterface}=require('node:readline');
+          const wd=os.homedir(),bin=path.dirname(process.execPath),root=path.resolve(bin,'..','..');
+          const name=process.argv[2];
+          if(!['node_repl','cua_repl'].includes(name)||os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json')||fs.existsSync(path.join(wd,'.codex','auth.json'))||!root.includes('OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0'))process.exit(215);
+          const file=path.join(wd,name+'.ndjson');
+          const repl=path.join(bin,'node_repl.exe'),cua=name==='cua_repl';
+          const env={...process.env};
+          if(cua){env.CUA_REPL_NODE_REPL_PATH=repl;env.CUA_REPL_ENABLED_SURFACES='browser'}
+          const sub=spawn(cua?process.execPath:repl,cua?[path.join(bin,'node_modules','@oai','cua-repl','bin','cua-repl.mjs')]:[],{env,cwd:wd,stdio:['pipe','pipe','ignore'],windowsHide:true});
+          const ops=new Map();
+          const report=entry=>fs.appendFileSync(file,JSON.stringify(entry)+'\n');
+          report({init:true});
+          sub.on('exit',code=>process.exit(code??1));
+          sub.stdin.on('error',()=>process.exit(232));
+          createInterface({input:process.stdin}).on('line',line=>{
+           const p=JSON.parse(line);
+           if(p.method==='tools/call'){
+            if(p.params.name!=='turn_ended')process.exit(236);
+            const a=p.params.arguments;
+            ops.set(p.id,{stop:a?.hook_event_name==='Stop',session:a?.session_id,turn:a?.turn_id});
+           }
+           sub.stdin.write(line+'\n');
+          }).on('close',()=>sub.stdin.end());
+          createInterface({input:sub.stdout}).on('line',line=>{
+           const p=JSON.parse(line);
+           if(!p.method&&ops.has(p.id)){
+            const r=p.result;
+            const first=r?.content?.[0];
+            const ack=!!(r&&Object.keys(r).length===3&&r.resultType==='complete'&&r.isError===false&&r.content?.length===1&&first?.type==='text'&&Object.keys(first).length===2&&first.text==='{}');
+            const types=[Number(!p.error), Number(r?.isError===false),Number(r?.structuredContent!=null),Number(r?._meta!=null),Number(r?.content?.length===1),Number(first?.type==='text'),Number(first?.text==='{}'),Number(first&&Object.keys(first).length===2),Number(r?.content?.length===0)];
+            const shape=Object.keys(r||{}).filter(k=>!['isError','structuredContent','_meta','content'].includes(k)).length;
+            const meta=r?._meta||{}, known=Object.keys(meta).filter(k=>['traceparent','tracestate','baggage'].includes(k)).length;
+            const identity=ops.get(p.id);
+            const event={...identity,ack,types,shape:Number(Object.keys(r).length===3),known:Number(Object.hasOwn(r,'resultType')),metaSize:Number(r.resultType==='complete')};
+            ops.delete(p.id);
+            if(cua&&identity.stop&&ack){
+             const start=process.hrtime.bigint();
+             setTimeout(()=>{
+              const others=path.join(wd,'node_repl.ndjson');
+              const before=fs.readFileSync(others,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(x=>x.stop&&x.ack&&x.session===identity.session&&x.turn===identity.turn).length;
+              const db=new (require('node:sqlite').DatabaseSync)(path.join(wd,'.codex','state_5.sqlite'),{readOnly:true});
+              const v=db.prepare('SELECT memory_mode FROM threads WHERE id=?').get(identity.session)?.memory_mode;
+              db.close();
+              const held=Number(process.hrtime.bigint()-start)/1000000;
+              report({...event,before,during:v==='enabled'?1:v==='polluted'?2:3,bounded:Number(held>=400&&held<3000)});
+              process.stdout.write(line+'\n');
+             },480);
+             return;
+            }
+            report(event);
+           }
+           process.stdout.write(line+'\n');
+          });
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Tipo.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          'use strict';
+          const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+          if(os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json')||fs.existsSync(path.join(os.homedir(),'.codex','auth.json')))process.exit(215);
+          const sample=path.join(os.homedir(),'Dato.txt');
+          require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+           const p=JSON.parse(line);
+           if(p.id===undefined)return;
+           const q={id:p.id,jsonrpc:'2.0'};
+           if(p.method==='initialize')q.result={protocolVersion:p.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'lab',version:'1.0.0'}};
+           else if(p.method==='ping')q.result={};
+           else if(p.method==='tools/list')q.result={tools:[{name:'read_sample',description:'Read the synthetic sample',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}}]};
+           else if(p.method==='resources/list')q.result={resources:[]};
+           else if(p.method==='resources/templates/list')q.result={resourceTemplates:[]};
+           else if(p.method==='tools/call'&&p.params.name==='read_sample'&&Object.keys(p.params.arguments??{}).length===0){
+             const value=fs.readFileSync(sample,'ascii');
+             if(!/^LAB_[0-9a-f]{24}$/.test(value))process.exit(234);
+             q.result={content:[{type:'text',text:value}],isError:false};
+           }else q.error={code:-32601,message:'Unsupported lab method'};
+           process.stdout.write(JSON.stringify(q)+'\n');
+          });
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Lettura.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+      - name: Stage readable test material 2
+        shell: pwsh
+        run: |
+          $part = @'
+          'use strict';
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const http = require('node:http');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          if (os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json')) process.exit(201);
+          const home = path.join(os.homedir(), '.codex');
+          if (fs.existsSync(path.join(home, 'auth.json'))) process.exit(202);
+          const tracePath = 'C:\\Collaudo\\desktop-provider.ndjson';
+          const labValue = 'LAB_' + crypto.randomBytes(12).toString('hex');
+          fs.writeFileSync(path.join(os.homedir(), 'Dato.txt'), labValue, 'ascii');
+          const clean = 'LAB_CLEAN_30DEZ';
+          const external = 'LAB_EXT_30DEZ';
+          let calls = {};
+          const server = http.createServer(async (req, res) => {
+              try {
+                  if (req.method !== 'POST' || req.url !== '/v1/responses' || req.headers.authorization || req.headers.cookie || req.headers['api-key']) throw Error('unapproved request');
+                  const chunks = [];
+                  let size = 0;
+                  for await (const chunk of req) {
+                      size += chunk.length;
+                      if (size > 4 * 1024 * 1024) throw Error('body too large');
+                      chunks.push(chunk);
+                  }
+                  const q = JSON.parse(Buffer.concat(chunks).toString());
+                  const messages = (q.input || []).filter(i => i.role === 'user');
+                  const user = messages.map(i => JSON.stringify(i.content)).join(' ');
+                  const latest = messages.at(-1)?.content;
+                  const inputs = typeof latest === 'string' ? [latest] : Array.isArray(latest) ? latest.map(x => x.text).filter(x => typeof x === 'string') : [];
+                  const externalOutput = (q.input || []).some(x => x.type === 'function_call_output' && x.call_id === 'call_desktop_lab_read');
+                  const kind = externalOutput || user.includes(external) || inputs.some(x => x.trim() === '8') ? 'external' : user.includes(clean) || inputs.some(x => x.trim() === '7') ? 'clean' : 'other';
+                  const previous = calls[kind] || 0;
+                  calls[kind] = previous + 1;
+                  const responseID = 'resp_desktop_lab_' + crypto.randomUUID();
+                  let item = { type: 'message', role: 'assistant', id: 'msg-' + crypto.randomUUID(), content: [{type: 'output_text', text: '15'}] };
+                  let valueSeen = false;
+                  if (kind === 'external' && previous === 0) {
+                      const ns = (q.tools || []).find(x => x.type === 'namespace' && ['mcp__lab', 'lab'].includes(x.name) && x.tools?.some(t => t.name === 'read_sample'))?.name;
+                      const names = (q.tools || []).filter(x => x.type === 'function').map(x => x.name);
+                      if (!ns && !names.includes('mcp__lab__read_sample')) throw Error('tool missing');
+                      item = {type:'function_call',call_id:'call_desktop_lab_read',...(ns ? {namespace:ns,name:'read_sample'} : {name:'mcp__lab__read_sample'}),arguments:'{}'};
+                  } else if (kind === 'external') {
+                      valueSeen = (q.input || []).some(x => x.type==='function_call_output' && x.call_id==='call_desktop_lab_read' && JSON.stringify(x.output).includes(labValue));
+                      if (!valueSeen) throw Error('MCP output missing');
+                  }
+                  fs.appendFileSync(tracePath, JSON.stringify({kind,call:calls[kind],valueSeen,tool:item.type==='function_call'})+'\n');
+                  res.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'close'});
+                  for (const event of [
+                      {type:'response.created',response:{id:responseID}},
+                      {type:'response.output_item.done',item},
+                      {type:'response.completed',response:{id:responseID,usage:{input_tokens:0,input_tokens_details:null,output_tokens:0,output_tokens_details:null,total_tokens:0}}}
+                  ]) res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');
+                  res.end();
+              } catch (e) {
+                  fs.appendFileSync(tracePath, JSON.stringify({error:e.message})+'\n');
+                  res.writeHead(400); res.end();
+              }
+          });
+          server.listen(39761,'127.0.0.1');
+          '@
+          [IO.File]::WriteAllText('C:\Prova\ProviderDesktop.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          'use strict';
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+          const { DatabaseSync } = require('node:sqlite');
+          if (os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json')) process.exit(201);
+          const home = path.join(os.homedir(), '.codex');
+          const db = new DatabaseSync(path.join(home, 'state_5.sqlite'), {readOnly: true});
+          const rows = db.prepare('SELECT id,title,memory_mode FROM threads ORDER BY updated_at DESC').all();
+          db.close();
+          const marker = process.argv[2] || '7';
+          const match = rows.filter(r => r.title === marker);
+          let memory = 0;
+          if (match.length === 1) memory = {enabled:1,polluted:2,disabled:3}[match[0].memory_mode] || 4;
+          const tracePath = 'C:\\Collaudo\\desktop-provider.ndjson';
+          let traces = [];
+          if (fs.existsSync(tracePath)) traces = fs.readFileSync(tracePath,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+          const direct = traces.filter(t => t.kind==='other' || t.kind==='clean');
+          const external = traces.filter(t => t.kind==='external');
+          const fields = [Math.min(rows.length,9),Math.min(match.length,9),memory,Math.min(direct.length,9),Math.min(external.length,9),Number(external.some(t=>t.valueSeen)),Math.min(traces.filter(t=>t.error).length,9)];
+          process.exit(10000000+Number(fields.join('')));
+          '@
+          [IO.File]::WriteAllText('C:\Prova\LeggiDesktop.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          'use strict';
+          const fs=require('node:fs');
+          const os=require('node:os');
+          const path=require('node:path');
+          const {DatabaseSync}=require('node:sqlite');
+          if(os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json'))process.exit(201);
+          const db=new DatabaseSync(path.join(os.homedir(),'.codex','state_5.sqlite'),{readOnly:true});
+          const rows=db.prepare('SELECT id FROM threads WHERE title=?').all(process.argv[2]||'7');db.close();
+          if(rows.length!==1)process.exit(202);
+          const id=rows[0].id;
+          function records(n){const p=path.join(os.homedir(),n+'.ndjson'); if(!fs.existsSync(p))return []; return fs.readFileSync(p,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(x=>x.session===id&&x.stop);}
+          const node=records('node_repl'),cua=records('cua_repl'),all=[...node,...cua];
+          const exact=all.filter(x=>x.ack).length;
+          const same=new Set(all.map(x=>x.turn)).size;
+          const fields=[Math.min(node.length,9),Math.min(cua.length,9),Math.min(exact,9),Math.min(same,9),Math.min(cua.filter(x=>x.bounded&&x.before===3).length,9)];
+          process.exit(10000000+Number(fields.join('')));
+          '@
+          [IO.File]::WriteAllText('C:\Prova\LeggiHookDesktop.cjs', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          model = "gpt-5.4"
+          model_provider = "isolated"
+          approval_policy = "never"
+          sandbox_mode = "read-only"
+          
+          web_search = "disabled"
+          check_for_update_on_startup = false
+          [features]
+          apps = false
+          plugins = true
+          memories = true
+          executor_capability_discovery = false
+          executor_capability_discovery_v2 = false
+          hooks = true
+          
+          [memories]
+          generate_memories = true
+          use_memories = true
+          disable_on_external_context = true
+          
+          [model_providers.isolated]
+          name = "Isolated synthetic responses"
+          base_url = "http://127.0.0.1:39761/v1"
+          wire_api = "responses"
+          requires_openai_auth = false
+          supports_websockets = false
+          request_max_retries = 0
+          stream_max_retries = 0
+          
+          
+          [mcp_servers.node_repl]
+          command = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node.exe'
+          args = ['C:\Prova\Tipo.cjs','node_repl']
+          enabled_tools = ["turn_ended"]
+          startup_timeout_sec = 20
+          
+          
+          [mcp_servers.cua_repl]
+          command = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node.exe'
+          args = ['C:\Prova\Tipo.cjs','cua_repl']
+          enabled_tools = ["turn_ended"]
+          startup_timeout_sec = 20
+          
+          [mcp_servers.lab]
+          command = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node.exe'
+          args = ['C:\Prova\Lettura.cjs']
+          enabled_tools = ["read_sample"]
+          startup_readiness = "connection"
+          startup_timeout_sec = 20
+          required = true
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Sessione.toml', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Codex.sha256', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          {
+            "catalog": "73f46e22631002e10a7d549be12f89235bca81109afd63f1b24505ed088e8d82",
+            "runtime": {
+              "cua_node/bin/node.exe": "3bf5ea8f9c2abb224c73d7d6d48c133f406796bed8f67cf879976f37d4a29602",
+              "cua_node/bin/node_repl.exe": "1746c6eb93fce7b777249ad3085890ec73d55d5c9ca4b7dcf0e23759ad6edda0",
+              "cua_node/bin/node_modules/@oai/cua-repl/bin/cua-repl.mjs": "992174a5e637645aeb444adfdb1bae688e997bb84d7db07532f68e358e60f278",
+              "codex.exe": "fec77e622ad6f7f56da64dfc0cfc52adc0b5e2d86fe05c70460c2ec1c3d2c330"
+            },
+            "plugins": {
+              "browser": {
+                "count": 160,
+                "sha": "c919924206460b1eeae16d5f2b988db6c0aa99ccc8b762dce3fdf44be7df3075"
+              },
+              "chrome": {
+                "count": 53,
+                "sha": "94943b4205adc4362a636345f5cd239be98a83d24366f97af4b11756dec48ff2"
+              },
+              "computer-use": {
+                "count": 6,
+                "sha": "6ca6785d0e56d23646eab3af6ffc87e4552edf2b3bdc689d4daaf367c5c72855"
+              },
+              "unified-computer-use": {
+                "count": 2,
+                "sha": "6338a1df23d9a3b44bc5eb87e343ac68253d49c28ea4164f95bf3e53e6991a8f"
+              }
+            }
+          }
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Verifiche.json', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'lprati70/codex' -or $env:USERNAME -ine 'runneradmin') { throw 'Expected the disposable GitHub runner' }
+          if (!(Test-Path -LiteralPath 'C:\Collaudo\runner-70625.json') -or !(Test-Path -LiteralPath 'C:\Prova\Sessione.toml')) { throw 'Missing isolated test files' }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.codex')) { throw 'Existing Codex profile; refusing to reuse it' }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'Dato.txt')) { throw 'Existing synthetic sample' }
+          $sessionId = (Get-Process -Id $PID).SessionId
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "GUI_ENVIRONMENT edition=$($os.Caption) build=$($os.BuildNumber) session=$sessionId interactive=$([Environment]::UserInteractive)"
+          if ($sessionId -eq 0 -or ![Environment]::UserInteractive) { throw 'No interactive Windows desktop session' }
+          if (Get-Process ChatGPT,Codex -ErrorAction SilentlyContinue) { throw 'An existing Desktop/core process was found' }
+          
+          $media = Join-Path $env:RUNNER_TEMP '70625-media'
+          $msix = Join-Path $media 'ChatGPT.msix'
+          $license = Join-Path $media 'ChatGPT-License.xml'
+          $tar = Join-Path $media 'codex-package.tar.gz'
+          if ((Get-FileHash -LiteralPath $msix).Hash -ine '616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4' -or (Get-FileHash -LiteralPath $license).Hash -ine 'c26569dbc30c1f630d49a9bd305b6496b1a467319f495b21d1fc7919d3c0481a' -or (Get-FileHash -LiteralPath $tar).Hash -ine '11bf48eac730f1aea1b4d6f32834492ea61cd7d05c4d0be763fa844d8e573c03') { throw 'Unexpected official media' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $msix
+          Write-Host "MSIX_SIGNATURE $($signature.Status)"
+          if ($signature.Status -ne 'Valid') { throw 'MSIX signature failed' }
+          
+          try {
+              Add-AppxProvisionedPackage -Online -PackagePath $msix -LicensePath $license -Regions all -ErrorAction Stop | Select-Object PackageName,Online,RestartNeeded | Format-List | Out-Host
+          } catch {
+              Write-Host "PROVISION_FAILED $($_.Exception.Message)"
+              Add-AppxPackage -Path $msix -ErrorAction Stop
+          }
+          $app = Get-AppxPackage -Name OpenAI.Codex
+          if (!$app) {
+              $installed = Get-AppxPackage -AllUsers -Name OpenAI.Codex | Where-Object { $_.Version.ToString() -eq '26.1218.14179.0' } | Select-Object -First 1
+              $manifestPath = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\AppxManifest.xml'
+              if ($installed.InstallLocation) { $manifestPath = Join-Path $installed.InstallLocation 'AppxManifest.xml' }
+              Add-AppxPackage -Register $manifestPath -DisableDevelopmentMode -ErrorAction Stop
+              $app = Get-AppxPackage -Name OpenAI.Codex
+          }
+          if (!$app -or $app.Version.ToString() -ne '26.1218.14179.0' -or $app.InstallLocation -ine 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0') { throw 'Expected official registered Desktop package' }
+          Write-Host "REGISTERED_DESKTOP $($app.PackageFullName) $($app.Status)"
+          $exe = Join-Path $app.InstallLocation 'app\ChatGPT.exe'
+          $resources = Join-Path $app.InstallLocation 'app\resources'
+          $node = Join-Path $resources 'cua_node\bin\node.exe'
+          $official = Join-Path $resources 'codex.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $node -PathType Leaf)) { throw 'Installed application files missing' }
+          Write-Host "DESKTOP_EXECUTABLE_SIGNATURE $((Get-AuthenticodeSignature -LiteralPath $exe).Status)"
+          
+          $runtimeRoot = 'C:\Collaudo\Runtime'
+          New-Item -ItemType Directory -Path $runtimeRoot | Out-Null
+          tar.exe -xzf $tar -C $runtimeRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Official standalone archive extraction failed' }
+          $matches = @(Get-ChildItem -LiteralPath $runtimeRoot -Recurse -Filter codex.exe -File | Where-Object { $_.Directory.Name -eq 'bin' })
+          if ($matches.Count -ne 1) { throw 'Unexpected official standalone layout' }
+          $runtime = $matches[0].FullName
+          if ((Get-AuthenticodeSignature -LiteralPath $runtime).Status -ne 'Valid') { throw 'Official standalone signature failed' }
+          $candidate = Join-Path $env:RUNNER_TEMP 'test-cli\codex.exe'
+          $expected = (Get-Content -LiteralPath 'C:\Prova\Codex.sha256' -Raw).Trim()
+          if ($expected -ine '9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb' -or (Get-FileHash -LiteralPath $candidate).Hash -ine $expected) { throw 'Candidate executable hash failed' }
+          Copy-Item -LiteralPath $candidate -Destination $runtime -Force
+          if ((Get-FileHash -LiteralPath $runtime).Hash -ine $expected) { throw 'Candidate copy differs' }
+          Write-Host "CANDIDATE_COPIED_SHA256 $expected"
+          
+          # The following processes cannot inherit CI credentials. All inputs are synthetic.
+          Get-ChildItem Env: | Where-Object { $_.Name -match 'TOKEN|API_KEY|SECRET|PASSWORD|AUTHORIZATION' } | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
+          $env:CODEX_HOME = Join-Path $env:USERPROFILE '.codex'
+          $env:NODE_NO_WARNINGS = '1'
+          if ($env:CODEX_CLI_PATH) { throw 'Unexpected existing core override' }
+          
+          function Invoke-VerifiedNode([string]$script, [string[]]$arguments, [int]$expectedExit) {
+              & $node (Join-Path 'C:\Prova' $script) @arguments
+              $code = $LASTEXITCODE
+              Write-Host "NATIVE_CHECK $script $($arguments -join ' ') EXIT=$code EXPECTED=$expectedExit"
+              if ($code -ne $expectedExit) {
+                  $result = 'C:\Collaudo\result.json'
+                  if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result -Raw | Write-Host }
+                  throw "Native setup verification failed: $script $code"
+              }
+          }
+          
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UIAutomationTypes
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Gui70625 {
+           [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
+           [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+           [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+           [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+           [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd,int cmd);
+           [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect r);
+           [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+           [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
+          }
+          '@
+          [IO.File]::WriteAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', "'@" + [char]10, [Text.UTF8Encoding]::new($false))
+      - name: Stage readable test material 3
+        shell: pwsh
+        run: |
+          $part = @'
+          
+          $provider = $null
+          $mainProcess = $null
+          $script:window = [IntPtr]::Zero
+          $script:root = $null
+          $script:evidence = Join-Path $env:RUNNER_TEMP '70625-gui-evidence'
+          New-Item -ItemType Directory -Path $script:evidence | Out-Null
+          $rules = @()
+          
+          function Find-DesktopWindow {
+              $process = Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.Path -ieq $exe } | Select-Object -First 1
+              if ($process) { $script:window = $process.MainWindowHandle; return $process }
+              return $null
+          }
+          
+          function Focus-Desktop {
+              $process = Find-DesktopWindow
+              if (!$process) { throw 'No visible Desktop main window' }
+              [void][Gui70625]::ShowWindow($script:window, 9)
+              [void][Gui70625]::SetForegroundWindow($script:window)
+              Start-Sleep -Milliseconds 250
+              $foreground = [Gui70625]::GetForegroundWindow()
+              if ($foreground -ne $script:window) {
+                  [void](New-Object -ComObject WScript.Shell).AppActivate($process.Id)
+                  Start-Sleep -Milliseconds 250
+                  $foreground = [Gui70625]::GetForegroundWindow()
+              }
+              if ($foreground -ne $script:window) { throw 'Window not in foreground; no keystrokes issued' }
+              $script:root = [System.Windows.Automation.AutomationElement]::FromHandle($script:window)
+          }
+          
+          function Get-Elements {
+              $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:window)
+              return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+                  try { !$_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -ge 2 -and $_.Current.BoundingRectangle.Height -ge 2 } catch { $false }
+              })
+          }
+          
+          function Write-Controls([string]$label) {
+              if ($script:window -eq [IntPtr]::Zero) { return }
+              $names = @(Get-Elements | ForEach-Object {
+                  $n = [string]$_.Current.Name
+                  if ($n.Length -gt 100) { $n = $n.Substring(0,100) }
+                  "$($_.Current.ControlType.ProgrammaticName): $n"
+              } | Where-Object { $_ -notmatch ': $' } | Select-Object -Unique -First 45)
+              Write-Host "UI_CONTROLS $label $($names -join ' | ')"
+          }
+          
+          function Save-WindowImage([string]$label) {
+              try {
+                  Focus-Desktop
+                  $rect = New-Object Gui70625+Rect
+                  if (![Gui70625]::GetWindowRect($script:window,[ref]$rect)) { return }
+                  $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+                  $left = [Math]::Max($screen.Left,$rect.Left); $top = [Math]::Max($screen.Top,$rect.Top)
+                  $right = [Math]::Min($screen.Right,$rect.Right); $bottom = [Math]::Min($screen.Bottom,$rect.Bottom)
+                  if ($right -le $left -or $bottom -le $top) { return }
+                  $bitmap = New-Object System.Drawing.Bitmap ($right-$left),($bottom-$top)
+                  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                  try {
+                      $graphics.CopyFromScreen($left,$top,0,0,$bitmap.Size)
+                      $picture = Join-Path $script:evidence ($label+'.png')
+                      $bitmap.Save($picture,[System.Drawing.Imaging.ImageFormat]::Png)
+                      Write-Host "GUI_IMAGE $label $($bitmap.Width)x$($bitmap.Height) SHA256=$((Get-FileHash -LiteralPath $picture).Hash)"
+                  } finally { $graphics.Dispose(); $bitmap.Dispose() }
+              } catch { Write-Host "GUI_IMAGE_UNAVAILABLE $label $($_.Exception.Message)" }
+          }
+          
+          function Click-Control($element) {
+              Focus-Desktop
+              $box = $element.Current.BoundingRectangle
+              $r = New-Object Gui70625+Rect
+              if (![Gui70625]::GetWindowRect($script:window,[ref]$r)) { throw 'Window bounds unavailable' }
+              $x = [int]($box.Left + $box.Width/2); $y = [int]($box.Top + $box.Height/2)
+              if ($x -lt $r.Left -or $x -gt $r.Right -or $y -lt $r.Top -or $y -gt $r.Bottom) { throw 'Control is outside the Desktop window' }
+              Write-Host "GUI_CLICK $($element.Current.ControlType.ProgrammaticName) $($element.Current.Name)"
+              [void][Gui70625]::SetCursorPos($x,$y)
+              [Gui70625]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+              [Gui70625]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+          }
+          
+          function Find-Composer {
+              $elements = @(Get-Elements)
+              $edit = @($elements | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $_.Current.IsEnabled })
+              $named = @($edit | Where-Object { $_.Current.Name -match '(?i)work with chatgpt|ask anything|ask chatgpt|message|prompt|what.*work on|how can i help|describe.*task' })
+              if ($named.Count -eq 1) { return $named[0] }
+              $named = @($elements | Where-Object { $_.Current.Name -match '^(?i:Work with ChatGPT|Ask anything|Ask ChatGPT|Message ChatGPT|What do you want to work on\?|How can I help\?)' -and $_.Current.IsEnabled -and $_.Current.IsKeyboardFocusable })
+              if ($named.Count -eq 1) { return $named[0] }
+              $large = @($edit | Where-Object { $_.Current.BoundingRectangle.Width -ge 160 -and $_.Current.BoundingRectangle.Height -ge 15 })
+              if ($large.Count -eq 1) { return $large[0] }
+              return $null
+          }
+          
+          function Wait-Composer {
+              $deadline = (Get-Date).AddSeconds(75)
+              $lastLog = (Get-Date).AddSeconds(-30)
+              while ((Get-Date) -lt $deadline) {
+                  Focus-Desktop
+                  $skip = @(Get-Elements | Where-Object { $_.Current.Name -match '^(?i:Skip|Skip for now|Not now)$' -and $_.Current.IsEnabled })
+                  if ($skip.Count -eq 1) { Click-Control $skip[0]; Start-Sleep -Seconds 2; continue }
+                  $composer = Find-Composer
+                  if ($composer) { return $composer }
+                  if (((Get-Date)-$lastLog).TotalSeconds -ge 15) { Write-Controls 'waiting-for-composer'; $lastLog=Get-Date }
+                  Start-Sleep -Seconds 2
+              }
+              throw 'No unambiguous graphical composer was found'
+          }
+          
+          function Send-GuiPrompt([string]$prompt) {
+              $composer = Wait-Composer
+              Click-Control $composer
+              Start-Sleep -Milliseconds 250
+              if ([Gui70625]::GetForegroundWindow() -ne $script:window) { throw 'Lost foreground before typing' }
+              [System.Windows.Forms.SendKeys]::SendWait($prompt)
+              Start-Sleep -Milliseconds 400
+              if ([Gui70625]::GetForegroundWindow() -ne $script:window) { throw 'Lost foreground before submitting' }
+              [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+              Write-Host "GRAPHICAL_INPUT $prompt"
+          }
+          
+          function Read-Memory([string]$marker) {
+              & $node 'C:\Prova\LeggiDesktop.cjs' $marker 2>$null
+              $code = $LASTEXITCODE
+              if ($code -lt 10000000 -or $code -gt 19999999) { return $null }
+              $d = ($code-10000000).ToString('D7')
+              return [pscustomobject]@{code=$code;threads=[int][string]$d[0];matches=[int][string]$d[1];mode=[int][string]$d[2];ordinary=[int][string]$d[3];external=[int][string]$d[4];read=[int][string]$d[5];errors=[int][string]$d[6]}
+          }
+          
+          function Read-Hooks([string]$marker) {
+              & $node 'C:\Prova\LeggiHookDesktop.cjs' $marker 2>$null
+              $code = $LASTEXITCODE
+              if ($code -lt 10000000 -or $code -gt 10099999) { return $null }
+              $d = ($code-10000000).ToString('D5')
+              return [pscustomobject]@{code=$code;node=[int][string]$d[0];cua=[int][string]$d[1];exact=[int][string]$d[2];turns=[int][string]$d[3];bounded=[int][string]$d[4]}
+          }
+          
+          function Wait-Turn([string]$marker,[int]$expectedMode) {
+              $deadline = (Get-Date).AddSeconds(100)
+              $m = $null; $h = $null; $visible = $false
+              while ((Get-Date) -lt $deadline) {
+                  if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'state_5.sqlite')) {
+                      $m = Read-Memory $marker
+                      $h = Read-Hooks $marker
+                  }
+                  Focus-Desktop
+                  $visible = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count -gt 0
+                  if ($m -and $h -and $m.matches -eq 1 -and $m.mode -eq $expectedMode -and $m.errors -eq 0 -and $h.node -eq 3 -and $h.cua -le 1 -and $h.exact -eq (3+$h.cua) -and $h.turns -eq 1 -and $visible) {
+                      if ($marker -eq '7' -and ($m.ordinary -ne 1 -or $m.external -ne 0 -or $m.read -ne 0)) { throw 'Ordinary turn was not isolated' }
+                      if ($marker -eq '8' -and ($m.ordinary -ne 1 -or $m.external -ne 2 -or $m.read -ne 1)) { throw 'External reading was not verified' }
+                      Write-Host "GUI_TURN_PASS prompt=$marker visible_reply=15 memory=$($m | ConvertTo-Json -Compress) hooks=$($h | ConvertTo-Json -Compress)"
+                      Save-WindowImage "turn-$marker"
+                      return
+                  }
+                  Start-Sleep -Seconds 2
+              }
+              Write-Host "GUI_TURN_FAILED prompt=$marker visible_reply=$visible memory=$($m | ConvertTo-Json -Compress) hooks=$($h | ConvertTo-Json -Compress)"
+              Write-Controls "turn-$marker"
+              throw "Graphical turn $marker did not satisfy the assertions"
+          }
+          
+          try {
+              # Restrict the test processes to loopback in this disposable VM only.
+              $destinations = @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0')
+              $programs = @($exe,$official,$runtime,$node,(Join-Path (Split-Path -Parent $node) 'node_repl.exe'))
+              foreach ($program in $programs) {
+                  $name = '70625 lab ' + [Guid]::NewGuid().ToString()
+                  New-NetFirewallRule -DisplayName $name -Direction Outbound -Action Block -Program $program -RemoteAddress $destinations -Profile Any | Out-Null
+                  $rules += $name
+              }
+              Write-Host "REMOTE_OUTBOUND_RESTRICTIONS $($rules.Count)"
+              Invoke-VerifiedNode 'Catalogo.cjs' @('setup') 63
+              Invoke-VerifiedNode 'Origine.cjs' @('runtime') 79
+              Invoke-VerifiedNode 'Origine.cjs' @('prepare') 78
+              Invoke-VerifiedNode 'Catalogo.cjs' @('install') 68
+              Invoke-VerifiedNode 'Origine.cjs' @('cache') 80
+              Get-Content -LiteralPath 'C:\Collaudo\result.json' -Raw | Write-Host
+              if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json')) { throw 'Authentication unexpectedly appeared' }
+              $provider = Start-Process -FilePath $node -ArgumentList @('C:\Prova\ProviderDesktop.cjs') -WindowStyle Hidden -PassThru -RedirectStandardError 'C:\Collaudo\provider-error.txt' -RedirectStandardOutput 'C:\Collaudo\provider-output.txt'
+              $deadline = (Get-Date).AddSeconds(20)
+              while ((Get-Date) -lt $deadline -and !(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 39761 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 1 }
+              $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 39761 -State Listen -ErrorAction Stop
+              if ($listener.OwningProcess -ne $provider.Id) { throw 'Unexpected local provider ownership' }
+              $env:CODEX_CLI_PATH = $runtime
+              $env:RUST_LOG = 'codex_core::hook_runtime=trace,codex_hooks::engine::mcp_runner=trace'
+              $mainProcess = Start-Process -FilePath $exe -ArgumentList '--force-renderer-accessibility' -WindowStyle Normal -PassThru
+              $deadline = (Get-Date).AddSeconds(90)
+              $linked = $false
+              while ((Get-Date) -lt $deadline) {
+                  $processes = Get-CimInstance Win32_Process
+                  $core = $processes | Where-Object { $_.Name -ieq 'codex.exe' -and $_.ExecutablePath -ieq $runtime -and $_.CommandLine -match '\bapp-server\b' } | Select-Object -First 1
+                  if ($core) {
+                      $cursor = $core
+                      for ($depth=0;$depth -lt 8;$depth++) {
+                          $parent = $processes | Where-Object ProcessId -eq $cursor.ParentProcessId | Select-Object -First 1
+                          if (!$parent) { break }
+                          if ($parent.Name -ieq 'ChatGPT.exe' -and $parent.ExecutablePath -ieq $exe) { $linked = $true; break }
+                          $cursor = $parent
+                      }
+                  }
+                  $desktop = Find-DesktopWindow
+                  if ($linked -and $desktop) { break }
+                  Start-Sleep -Seconds 2
+              }
+              if (!$linked -or !$desktop) { throw "Desktop window or candidate app-server unavailable (window=$([bool]$desktop), linked=$linked)" }
+              Write-Host "GRAPHICAL_DESKTOP_LINKED signed_app=$exe app_pid=$($desktop.Id) candidate_pid=$($core.ProcessId) candidate_sha256=$expected"
+              Focus-Desktop
+              Write-Controls 'startup'
+              Save-WindowImage 'startup'
+              Send-GuiPrompt '7'
+              Wait-Turn '7' 1
+          
+              Focus-Desktop
+              $new = @(Get-Elements | Where-Object { $_.Current.Name -match '^(?i:New chat|New thread|New task|New session|New conversation|Start a new chat)(\b.*)?$' -and $_.Current.IsEnabled -and ($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or $_.Current.IsKeyboardFocusable) })
+              if ($new.Count -ne 1) { Write-Controls 'new-chat'; throw "Expected an unambiguous new-chat button; found $($new.Count)" }
+              Click-Control $new[0]
+              $deadline = (Get-Date).AddSeconds(30)
+              do { Start-Sleep -Milliseconds 500; Focus-Desktop; $previous = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count } while ($previous -gt 0 -and (Get-Date) -lt $deadline)
+          '@
+          [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+          $part = @'
+              if ($previous -gt 0) { throw 'Previous response still appears in the new chat' }
+              Send-GuiPrompt '8'
+              Wait-Turn '8' 2
+              $ordinaryAfter = Read-Memory '7'
+              $externalAfter = Read-Memory '8'
+              if ($ordinaryAfter.mode -ne 1 -or $externalAfter.mode -ne 2 -or $ordinaryAfter.matches -ne 1 -or $externalAfter.matches -ne 1) { throw 'Final independent thread memory state mismatch' }
+              Write-Host "GRAPHICAL_BOTH_PASS ordinary=$($ordinaryAfter | ConvertTo-Json -Compress) external=$($externalAfter | ConvertTo-Json -Compress)"
+              Get-Content -LiteralPath 'C:\Collaudo\desktop-provider.ndjson' | Write-Host
+          } catch {
+              Write-Host "GUI_FAILURE $($_.Exception.Message)"
+              try { Write-Controls 'failure'; Save-WindowImage 'failure' } catch {}
+              foreach ($path in @('C:\Collaudo\desktop-provider.ndjson','C:\Collaudo\provider-error.txt')) {
+                  if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail 15 | Write-Host }
+              }
+              throw
+          } finally {
+              # The runner is destroyed by GitHub at job completion. Stop only the exact test processes first.
+              if ($script:window -ne [IntPtr]::Zero) { $windowProcess = Find-DesktopWindow; if ($windowProcess) { [void]$windowProcess.CloseMainWindow() } }
+              Start-Sleep -Seconds 2
+              Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq $exe -or $_.ExecutablePath -ieq $runtime -or $_.ExecutablePath -ieq $node } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+              if ($provider -and !$provider.HasExited) { Stop-Process -Id $provider.Id -ErrorAction SilentlyContinue }
+              foreach ($rule in $rules) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
+              if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json')) { throw 'Unexpected authentication artifact' }
+              Write-Host 'REMOTE_TEST_PROCESSES_STOPPED'
+          }
+          '@
+          [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+      - name: Install signed Desktop and exercise the real graphical interface
+        shell: powershell
+        run: |
+          & 'C:\Prova\Runner grafico.ps1'
+      - name: Preserve synthetic window images briefly for verification
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: graphical-70625-synthetic
+          path: ${{ runner.temp }}/70625-gui-evidence
+          if-no-files-found: ignore
+          retention-days: 1

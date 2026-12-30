@@ -466,6 +466,30 @@ jobs:
           const clean = 'LAB_CLEAN_30DEZ';
           const external = 'LAB_EXT_30DEZ';
           let calls = {};
+          // Attribute each model request to the actual TCP client in the disposable VM.
+          function peerIdentity(port) {
+              if (!Number.isInteger(port) || port < 1 || port > 65535) return {candidate:false, desktop:false, error:'invalid peer'};
+              const command = [
+                  "$ErrorActionPreference='Stop'",
+                  "$rows=@(Get-NetTCPConnection -LocalPort "+port+" -RemotePort 39761 -State Established | Where-Object { $_.RemoteAddress -eq '127.0.0.1' -or $_.RemoteAddress -eq '::ffff:127.0.0.1' })",
+                  "if($rows.Count -ne 1){throw 'unexpected peer count'}",
+                  "$processes=@(Get-CimInstance Win32_Process)",
+                  "$cursor=$processes | Where-Object ProcessId -eq $rows[0].OwningProcess | Select-Object -First 1",
+                  "$chain=@()",
+                  "for($n=0;$cursor -and $n -lt 8;$n++){$chain+=@{name=$cursor.Name;pid=$cursor.ProcessId;parent=$cursor.ParentProcessId;path=$cursor.ExecutablePath};$cursor=$processes | Where-Object ProcessId -eq $cursor.ParentProcessId | Select-Object -First 1}",
+                  "ConvertTo-Json -InputObject @($chain) -Compress"
+              ].join('; ');
+              try {
+                  const raw = require('node:child_process').execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{encoding:'utf8',timeout:12000,windowsHide:true,stdio:['ignore','pipe','ignore']});
+                  const chain = JSON.parse(raw.trim());
+                  const expected = String(process.env.LAB_EXPECTED_CORE||'').toLowerCase();
+                  const signedDesktop = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe'.toLowerCase();
+                  return {candidate:chain.some(p=>expected&&String(p.path||'').toLowerCase()===expected),desktop:chain.some(p=>String(p.path||'').toLowerCase()===signedDesktop),chain};
+              } catch (e) {
+                  return {candidate:false,desktop:false,error:'TCP process correlation did not return a valid result'};
+              }
+          }
+          
           const server = http.createServer(async (req, res) => {
               try {
                   if (req.method !== 'POST' || req.url !== '/v1/responses' || req.headers.authorization || req.headers.cookie || req.headers['api-key']) throw Error('unapproved request');
@@ -497,7 +521,7 @@ jobs:
                       valueSeen = (q.input || []).some(x => x.type==='function_call_output' && x.call_id==='call_desktop_lab_read' && JSON.stringify(x.output).includes(labValue));
                       if (!valueSeen) throw Error('MCP output missing');
                   }
-                  fs.appendFileSync(tracePath, JSON.stringify({kind,call:calls[kind],valueSeen,tool:item.type==='function_call'})+'\n');
+                  fs.appendFileSync(tracePath, JSON.stringify({kind,call:calls[kind],valueSeen,tool:item.type==='function_call',peer:kind==='clean'||kind==='external'?peerIdentity(req.socket.remotePort):null})+'\n');
                   res.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'close'});
                   for (const event of [
                       {type:'response.created',response:{id:responseID}},
@@ -531,7 +555,7 @@ jobs:
           const tracePath = 'C:\\Collaudo\\desktop-provider.ndjson';
           let traces = [];
           if (fs.existsSync(tracePath)) traces = fs.readFileSync(tracePath,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
-          const direct = traces.filter(t => t.kind==='other' || t.kind==='clean');
+          const direct = traces.filter(t => t.kind==='clean');
           const external = traces.filter(t => t.kind==='external');
           const fields = [Math.min(rows.length,9),Math.min(match.length,9),memory,Math.min(direct.length,9),Math.min(external.length,9),Number(external.some(t=>t.valueSeen)),Math.min(traces.filter(t=>t.error).length,9)];
           process.exit(10000000+Number(fields.join('')));
@@ -643,6 +667,9 @@ jobs:
           }
           '@
           [IO.File]::WriteAllText('C:\Prova\Verifiche.json', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+      - name: Stage readable test material 3
+        shell: pwsh
+        run: |
           $part = @'
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'lprati70/codex' -or $env:USERNAME -ine 'runneradmin') { throw 'Expected the disposable GitHub runner' }
@@ -736,7 +763,7 @@ jobs:
           '@
           [IO.File]::WriteAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
           [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', "'@" + [char]10, [Text.UTF8Encoding]::new($false))
-      - name: Stage readable test material 3
+      - name: Stage readable test material 4
         shell: pwsh
         run: |
           $part = @'
@@ -753,6 +780,31 @@ jobs:
               $process = Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.Path -ieq $exe } | Select-Object -First 1
               if ($process) { $script:window = $process.MainWindowHandle; return $process }
               return $null
+          }
+          
+          function Find-CandidateCore {
+              $processes = @(Get-CimInstance Win32_Process)
+              $cores = @($processes | Where-Object { $_.Name -ieq 'codex.exe' -and $_.ExecutablePath -ieq $runtime -and $_.CommandLine -match '\bapp-server\b' })
+              foreach ($coreProcess in $cores) {
+                  $cursor = $coreProcess
+                  for ($depth=0;$depth -lt 8;$depth++) {
+                      $parent = $processes | Where-Object ProcessId -eq $cursor.ParentProcessId | Select-Object -First 1
+                      if (!$parent) { break }
+                      if ($parent.Name -ieq 'ChatGPT.exe' -and $parent.ExecutablePath -ieq $exe) {
+                          return [pscustomobject]@{candidatePid=$coreProcess.ProcessId;desktopPid=$parent.ProcessId;path=$coreProcess.ExecutablePath}
+                      }
+                      $cursor = $parent
+                  }
+              }
+              return $null
+          }
+          
+          function Observe-CandidateCore([string]$label) {
+              $identity = Find-CandidateCore
+              if ($identity) {
+                  $script:turnIdentity = $identity
+                  Write-Host "LIVE_CANDIDATE $label $($identity | ConvertTo-Json -Compress)"
+              }
           }
           
           function Focus-Desktop {
@@ -821,6 +873,30 @@ jobs:
               [Gui70625]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
           }
           
+          function Open-NewChat {
+              Focus-Desktop
+              $elements = @(Get-Elements)
+              $new = @($elements | Where-Object { $_.Current.Name -match '^(?i:New chat|New thread|New task|New session|New conversation|Start a new chat)(\b.*)?$' -and $_.Current.IsEnabled -and ($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or $_.Current.IsKeyboardFocusable) })
+              if ($new.Count -eq 1) { Click-Control $new[0]; return }
+              if ($new.Count -gt 1) { throw 'Multiple possible new-chat controls' }
+              # The preceding test's verified 870x600 window image shows New chat at (69,105).
+              $sidebar = @($elements | Where-Object { $_.Current.Name -eq 'Hide sidebar' }).Count -eq 1
+              $plugins = @($elements | Where-Object { $_.Current.Name -eq 'Plugins' }).Count -eq 1
+              $history = @($elements | Where-Object { $_.Current.Name -eq 'Chat history' }).Count -eq 1
+              $r = New-Object Gui70625+Rect
+              if (!$sidebar -or !$plugins -or !$history -or ![Gui70625]::GetWindowRect($script:window,[ref]$r)) {
+                  Write-Controls 'new-chat'; throw 'The verified New chat position cannot be applied to this window'
+              }
+              $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $left = [Math]::Max($screen.Left,$r.Left); $top = [Math]::Max($screen.Top,$r.Top)
+              $right = [Math]::Min($screen.Right,$r.Right); $bottom = [Math]::Min($screen.Bottom,$r.Bottom)
+              if (($right-$left) -ne 870 -or ($bottom-$top) -ne 600) { throw 'New chat window image size differs from the verified view' }
+              Write-Host 'GUI_CLICK visible New chat at window-relative (69,105), verified 870x600 layout'
+              [void][Gui70625]::SetCursorPos($left+69,$top+105)
+              [Gui70625]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+              [Gui70625]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+          }
+          
           function Find-Composer {
               $elements = @(Get-Elements)
               $edit = @($elements | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $_.Current.IsEnabled })
@@ -850,6 +926,8 @@ jobs:
           
           function Send-GuiPrompt([string]$prompt) {
               $composer = Wait-Composer
+              $script:turnIdentity = $null
+              Observe-CandidateCore "before-input-$prompt"
               Click-Control $composer
               Start-Sleep -Milliseconds 250
               if ([Gui70625]::GetForegroundWindow() -ne $script:window) { throw 'Lost foreground before typing' }
@@ -880,6 +958,7 @@ jobs:
               $deadline = (Get-Date).AddSeconds(100)
               $m = $null; $h = $null; $visible = $false
               while ((Get-Date) -lt $deadline) {
+                  if (!$script:turnIdentity) { Observe-CandidateCore "during-turn-$marker" }
                   if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'state_5.sqlite')) {
                       $m = Read-Memory $marker
                       $h = Read-Hooks $marker
@@ -889,6 +968,15 @@ jobs:
                   if ($m -and $h -and $m.matches -eq 1 -and $m.mode -eq $expectedMode -and $m.errors -eq 0 -and $h.node -eq 3 -and $h.cua -le 1 -and $h.exact -eq (3+$h.cua) -and $h.turns -eq 1 -and $visible) {
                       if ($marker -eq '7' -and ($m.ordinary -ne 1 -or $m.external -ne 0 -or $m.read -ne 0)) { throw 'Ordinary turn was not isolated' }
                       if ($marker -eq '8' -and ($m.ordinary -ne 1 -or $m.external -ne 2 -or $m.read -ne 1)) { throw 'External reading was not verified' }
+                      Observe-CandidateCore "after-turn-$marker"
+                      $kind = if ($marker -eq '7') { 'clean' } else { 'external' }
+                      $requests = @(Get-Content -LiteralPath 'C:\Collaudo\desktop-provider.ndjson' | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq $kind })
+                      $peers = @($requests | Where-Object { $_.peer.candidate -and $_.peer.desktop })
+                      Write-Host "GUI_RESPONSE_PEERS prompt=$marker verified=$($peers.Count) requests=$($requests.Count)"
+                      if ($peers.Count -ne $requests.Count -and !$script:turnIdentity) {
+                          Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^codex.*\.exe$' } | Select-Object Name,ProcessId,ParentProcessId,ExecutablePath | Format-Table -AutoSize | Out-Host
+                          throw "Graphical response verified, but no live candidate identity observed around turn $marker"
+                      }
                       Write-Host "GUI_TURN_PASS prompt=$marker visible_reply=15 memory=$($m | ConvertTo-Json -Compress) hooks=$($h | ConvertTo-Json -Compress)"
                       Save-WindowImage "turn-$marker"
                       return
@@ -902,6 +990,12 @@ jobs:
           
           try {
               # Restrict the test processes to loopback in this disposable VM only.
+          '@
+          [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
+      - name: Stage readable test material 5
+        shell: pwsh
+        run: |
+          $part = @'
               $externalInterfaces = @(Get-NetIPInterface -ConnectionState Connected | Where-Object { $_.InterfaceIndex -ne 1 -and $_.InterfaceAlias -notmatch '(?i)loopback' } | Select-Object -ExpandProperty InterfaceAlias -Unique)
               if ($externalInterfaces.Count -lt 1) { throw 'No external interface identified for the isolation rules' }
               Write-Host "REMOTE_EXTERNAL_INTERFACES $($externalInterfaces -join ',')"
@@ -920,6 +1014,7 @@ jobs:
               Invoke-VerifiedNode 'Origine.cjs' @('cache') 80
               Get-Content -LiteralPath 'C:\Collaudo\result.json' -Raw | Write-Host
               if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json')) { throw 'Authentication unexpectedly appeared' }
+              $env:LAB_EXPECTED_CORE = $runtime
               $provider = Start-Process -FilePath $node -ArgumentList @('C:\Prova\ProviderDesktop.cjs') -WindowStyle Hidden -PassThru -RedirectStandardError 'C:\Collaudo\provider-error.txt' -RedirectStandardOutput 'C:\Collaudo\provider-output.txt'
               $deadline = (Get-Date).AddSeconds(20)
               while ((Get-Date) -lt $deadline -and !(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 39761 -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 1 }
@@ -929,40 +1024,25 @@ jobs:
               $env:RUST_LOG = 'codex_core::hook_runtime=trace,codex_hooks::engine::mcp_runner=trace'
               $mainProcess = Start-Process -FilePath $exe -ArgumentList '--force-renderer-accessibility' -WindowStyle Normal -PassThru
               $deadline = (Get-Date).AddSeconds(90)
-              $linked = $false
+              $linked = $null
               while ((Get-Date) -lt $deadline) {
-                  $processes = Get-CimInstance Win32_Process
-                  $core = $processes | Where-Object { $_.Name -ieq 'codex.exe' -and $_.ExecutablePath -ieq $runtime -and $_.CommandLine -match '\bapp-server\b' } | Select-Object -First 1
-                  if ($core) {
-                      $cursor = $core
-                      for ($depth=0;$depth -lt 8;$depth++) {
-                          $parent = $processes | Where-Object ProcessId -eq $cursor.ParentProcessId | Select-Object -First 1
-                          if (!$parent) { break }
-                          if ($parent.Name -ieq 'ChatGPT.exe' -and $parent.ExecutablePath -ieq $exe) { $linked = $true; break }
-                          $cursor = $parent
-                      }
-                  }
+                  $currentIdentity = Find-CandidateCore
+                  if ($currentIdentity) { $linked = $currentIdentity }
                   $desktop = Find-DesktopWindow
                   if ($linked -and $desktop) { break }
                   Start-Sleep -Seconds 2
               }
               if (!$linked -or !$desktop) { throw "Desktop window or candidate app-server unavailable (window=$([bool]$desktop), linked=$linked)" }
-              Write-Host "GRAPHICAL_DESKTOP_LINKED signed_app=$exe app_pid=$($desktop.Id) candidate_pid=$($core.ProcessId) candidate_sha256=$expected"
+              Write-Host "GRAPHICAL_DESKTOP_LINKED signed_app=$exe app_pid=$($desktop.Id) candidate_pid=$($linked.candidatePid) candidate_parent=$($linked.desktopPid) candidate_sha256=$expected"
               Focus-Desktop
               Write-Controls 'startup'
               Save-WindowImage 'startup'
               Send-GuiPrompt '7'
               Wait-Turn '7' 1
           
-              Focus-Desktop
-              $new = @(Get-Elements | Where-Object { $_.Current.Name -match '^(?i:New chat|New thread|New task|New session|New conversation|Start a new chat)(\b.*)?$' -and $_.Current.IsEnabled -and ($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or $_.Current.IsKeyboardFocusable) })
-              if ($new.Count -ne 1) { Write-Controls 'new-chat'; throw "Expected an unambiguous new-chat button; found $($new.Count)" }
-              Click-Control $new[0]
+              Open-NewChat
               $deadline = (Get-Date).AddSeconds(30)
               do { Start-Sleep -Milliseconds 500; Focus-Desktop; $previous = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count } while ($previous -gt 0 -and (Get-Date) -lt $deadline)
-          '@
-          [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
-          $part = @'
               if ($previous -gt 0) { throw 'Previous response still appears in the new chat' }
               Send-GuiPrompt '8'
               Wait-Turn '8' 2

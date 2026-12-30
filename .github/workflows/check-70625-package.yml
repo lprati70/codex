@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     env:
-      ZIP_HASH: '49c98edee47f6d81cd3705e58966b916a7dc56590b6a4cbc159d053e5dc86d23'
-      BUILD_ID: '51817423523'
-      BUILD_COMMIT: 'a50046db4177b6a5e5503762336ae5cb0570de17'
+      ZIP_HASH: 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41'
+      BUILD_ID: '52790777746'
+      BUILD_COMMIT: '833e441d6436f3a9b794f7254a85ee027460999b'
       PROGRAM_HASH: '52a4be3d493b019013afb492861786c2dbd604ed2e32d6585828e3f448c5f7d4'
     steps:
       - name: Preserve source bytes on the disposable runner
@@ -31,7 +31,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'test-cli') | Out-Null
           $path = Join-Path $env:RUNNER_TEMP 'test-cli/bundle.zip'
-          gh api repos/lprati70/codex/actions/artifacts/17861807212/zip > $path
+          gh api repos/lprati70/codex/actions/artifacts/18259241989/zip > $path
           if ($LASTEXITCODE -ne 0) { throw 'Archive download failed' }
           if ((Get-FileHash -LiteralPath $path).Hash -ne $env:ZIP_HASH) { throw 'Wrong artifact' }
           $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'

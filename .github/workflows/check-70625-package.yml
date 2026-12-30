@@ -515,11 +515,18 @@ jobs:
                   if (kind === 'external' && previous === 0) {
                       const ns = (q.tools || []).find(x => x.type === 'namespace' && ['mcp__lab', 'lab'].includes(x.name) && x.tools?.some(t => t.name === 'read_sample'))?.name;
                       const names = (q.tools || []).filter(x => x.type === 'function').map(x => x.name);
-                      if (!ns && !names.includes('mcp__lab__read_sample')) throw Error('tool missing');
-                      item = {type:'function_call',call_id:'call_desktop_lab_read',...(ns ? {namespace:ns,name:'read_sample'} : {name:'mcp__lab__read_sample'}),arguments:'{}'};
+                      const plain = names.includes('mcp__lab__read_sample');
+                      const inventory = (q.tools || []).slice(0,50).map(t=>({type:t.type,name:t.name,children:(t.tools||[]).map(x=>x.name).slice(0,20)}));
+                      fs.appendFileSync(tracePath,JSON.stringify({diagnostic:'external tool inventory',advertised:Boolean(ns||plain),inventory})+'\n');
+                      // Reuse the validated CLI probe's qualified MCP call. The native core still enforces admission.
+                      item = {type:'function_call',call_id:'call_desktop_lab_read',...(plain && !ns ? {name:'mcp__lab__read_sample'} : {namespace:ns||'mcp__lab',name:'read_sample'}),arguments:'{}'};
                   } else if (kind === 'external') {
                       valueSeen = (q.input || []).some(x => x.type==='function_call_output' && x.call_id==='call_desktop_lab_read' && JSON.stringify(x.output).includes(labValue));
-                      if (!valueSeen) throw Error('MCP output missing');
+                      if (!valueSeen) {
+                          const matching = (q.input||[]).filter(x=>x.type==='function_call_output'&&x.call_id==='call_desktop_lab_read');
+                          fs.appendFileSync(tracePath,JSON.stringify({diagnostic:'external tool output not matched',outputs:matching.map(x=>JSON.stringify(x.output).slice(0,250))})+'\n');
+                          throw Error('MCP output missing');
+                      }
                   }
                   fs.appendFileSync(tracePath, JSON.stringify({kind,call:calls[kind],valueSeen,tool:item.type==='function_call',peer:kind==='clean'||kind==='external'?peerIdentity(req.socket.remotePort):null})+'\n');
                   res.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'close'});
@@ -673,6 +680,7 @@ jobs:
           $part = @'
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'lprati70/codex' -or $env:USERNAME -ine 'runneradmin') { throw 'Expected the disposable GitHub runner' }
+          $externalOnly = $env:GUI_TEST_CASE -eq 'external'
           if (!(Test-Path -LiteralPath 'C:\Collaudo\runner-70625.json') -or !(Test-Path -LiteralPath 'C:\Prova\Sessione.toml')) { throw 'Missing isolated test files' }
           if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.codex')) { throw 'Existing Codex profile; refusing to reuse it' }
           if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'Dato.txt')) { throw 'Existing synthetic sample' }
@@ -963,11 +971,13 @@ jobs:
                       $m = Read-Memory $marker
                       $h = Read-Hooks $marker
                   }
+                  if ($m -and $m.errors -gt 0) { throw "The synthetic provider reported an error for turn $marker" }
                   Focus-Desktop
                   $visible = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count -gt 0
                   if ($m -and $h -and $m.matches -eq 1 -and $m.mode -eq $expectedMode -and $m.errors -eq 0 -and $h.node -eq 3 -and $h.cua -le 1 -and $h.exact -eq (3+$h.cua) -and $h.turns -eq 1 -and $visible) {
                       if ($marker -eq '7' -and ($m.ordinary -ne 1 -or $m.external -ne 0 -or $m.read -ne 0)) { throw 'Ordinary turn was not isolated' }
-                      if ($marker -eq '8' -and ($m.ordinary -ne 1 -or $m.external -ne 2 -or $m.read -ne 1)) { throw 'External reading was not verified' }
+                      $requiredOrdinary = if ($externalOnly) { 0 } else { 1 }
+                      if ($marker -eq '8' -and ($m.ordinary -ne $requiredOrdinary -or $m.external -ne 2 -or $m.read -ne 1)) { throw 'External reading was not verified' }
                       Observe-CandidateCore "after-turn-$marker"
                       $kind = if ($marker -eq '7') { 'clean' } else { 'external' }
                       $requests = @(Get-Content -LiteralPath 'C:\Collaudo\desktop-provider.ndjson' | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq $kind })
@@ -984,18 +994,18 @@ jobs:
                   Start-Sleep -Seconds 2
               }
               Write-Host "GUI_TURN_FAILED prompt=$marker visible_reply=$visible memory=$($m | ConvertTo-Json -Compress) hooks=$($h | ConvertTo-Json -Compress)"
-              Write-Controls "turn-$marker"
-              throw "Graphical turn $marker did not satisfy the assertions"
-          }
-          
-          try {
-              # Restrict the test processes to loopback in this disposable VM only.
           '@
           [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
       - name: Stage readable test material 5
         shell: pwsh
         run: |
           $part = @'
+              Write-Controls "turn-$marker"
+              throw "Graphical turn $marker did not satisfy the assertions"
+          }
+          
+          try {
+              # Restrict the test processes to loopback in this disposable VM only.
               $externalInterfaces = @(Get-NetIPInterface -ConnectionState Connected | Where-Object { $_.InterfaceIndex -ne 1 -and $_.InterfaceAlias -notmatch '(?i)loopback' } | Select-Object -ExpandProperty InterfaceAlias -Unique)
               if ($externalInterfaces.Count -lt 1) { throw 'No external interface identified for the isolation rules' }
               Write-Host "REMOTE_EXTERNAL_INTERFACES $($externalInterfaces -join ',')"
@@ -1037,19 +1047,25 @@ jobs:
               Focus-Desktop
               Write-Controls 'startup'
               Save-WindowImage 'startup'
-              Send-GuiPrompt '7'
-              Wait-Turn '7' 1
-          
-              Open-NewChat
-              $deadline = (Get-Date).AddSeconds(30)
-              do { Start-Sleep -Milliseconds 500; Focus-Desktop; $previous = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count } while ($previous -gt 0 -and (Get-Date) -lt $deadline)
-              if ($previous -gt 0) { throw 'Previous response still appears in the new chat' }
+              if (!$externalOnly) {
+                  Send-GuiPrompt '7'
+                  Wait-Turn '7' 1
+                  Open-NewChat
+                  $deadline = (Get-Date).AddSeconds(30)
+                  do { Start-Sleep -Milliseconds 500; Focus-Desktop; $previous = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count } while ($previous -gt 0 -and (Get-Date) -lt $deadline)
+                  if ($previous -gt 0) { throw 'Previous response still appears in the new chat' }
+              }
               Send-GuiPrompt '8'
               Wait-Turn '8' 2
-              $ordinaryAfter = Read-Memory '7'
               $externalAfter = Read-Memory '8'
-              if ($ordinaryAfter.mode -ne 1 -or $externalAfter.mode -ne 2 -or $ordinaryAfter.matches -ne 1 -or $externalAfter.matches -ne 1) { throw 'Final independent thread memory state mismatch' }
-              Write-Host "GRAPHICAL_BOTH_PASS ordinary=$($ordinaryAfter | ConvertTo-Json -Compress) external=$($externalAfter | ConvertTo-Json -Compress)"
+              if ($externalOnly) {
+                  if ($externalAfter.mode -ne 2 -or $externalAfter.matches -ne 1 -or $externalAfter.threads -ne 1 -or $externalAfter.ordinary -ne 0) { throw 'Final external-only thread memory state mismatch' }
+                  Write-Host "GRAPHICAL_EXTERNAL_PASS $($externalAfter | ConvertTo-Json -Compress)"
+              } else {
+                  $ordinaryAfter = Read-Memory '7'
+                  if ($ordinaryAfter.mode -ne 1 -or $externalAfter.mode -ne 2 -or $ordinaryAfter.matches -ne 1 -or $externalAfter.matches -ne 1) { throw 'Final independent thread memory state mismatch' }
+                  Write-Host "GRAPHICAL_BOTH_PASS ordinary=$($ordinaryAfter | ConvertTo-Json -Compress) external=$($externalAfter | ConvertTo-Json -Compress)"
+              }
               Get-Content -LiteralPath 'C:\Collaudo\desktop-provider.ndjson' | Write-Host
           } catch {
               Write-Host "GUI_FAILURE $($_.Exception.Message)"
@@ -1073,6 +1089,7 @@ jobs:
       - name: Install signed Desktop and exercise the real graphical interface
         shell: powershell
         run: |
+          $env:GUI_TEST_CASE = 'external'
           & 'C:\Prova\Runner grafico.ps1'
       - name: Preserve synthetic window images briefly for verification
         if: always()

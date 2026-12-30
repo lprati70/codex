@@ -902,11 +902,14 @@ jobs:
           
           try {
               # Restrict the test processes to loopback in this disposable VM only.
-              $destinations = @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0')
+              $externalInterfaces = @(Get-NetIPInterface -ConnectionState Connected | Where-Object { $_.InterfaceIndex -ne 1 -and $_.InterfaceAlias -notmatch '(?i)loopback' } | Select-Object -ExpandProperty InterfaceAlias -Unique)
+              if ($externalInterfaces.Count -lt 1) { throw 'No external interface identified for the isolation rules' }
+              Write-Host "REMOTE_EXTERNAL_INTERFACES $($externalInterfaces -join ',')"
+              Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table | Out-Host
               $programs = @($exe,$official,$runtime,$node,(Join-Path (Split-Path -Parent $node) 'node_repl.exe'))
               foreach ($program in $programs) {
                   $name = '70625 lab ' + [Guid]::NewGuid().ToString()
-                  New-NetFirewallRule -DisplayName $name -Direction Outbound -Action Block -Program $program -RemoteAddress $destinations -Profile Any | Out-Null
+                  New-NetFirewallRule -DisplayName $name -Direction Outbound -Action Block -Program $program -InterfaceAlias $externalInterfaces -RemoteAddress Any -Profile Any | Out-Null
                   $rules += $name
               }
               Write-Host "REMOTE_OUTBOUND_RESTRICTIONS $($rules.Count)"

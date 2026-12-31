@@ -9,21 +9,35 @@ permissions:
 jobs:
   archive:
     if: github.repository == 'lprati70/codex'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: windows-2025
+    timeout-minutes: 18
     steps:
-      - name: Acquire original artifact and verify both byte streams
-        shell: bash
+      - name: Record Windows runner availability and acquire the original ZIP
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          echo "source_run=52790777746 source_artifact=18259241989 retention_days=7"
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted runner' }
+          $session = (Get-Process -Id $PID).SessionId
+          Write-Host "WINDOWS_ALLOCATION run=$env:GITHUB_RUN_ID session=$session interactive=$([Environment]::UserInteractive) os=$([Environment]::OSVersion.Version)"
           gh api repos/lprati70/codex/actions/artifacts/18259241989/zip > original.zip
-          echo 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41  original.zip' | sha256sum --check
-          test "$(stat --format=%s original.zip)" = 532820064
-          unzip -p original.zip codex.exe | sha256sum | tee member.sha256
-          echo '9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb  -' | cmp - member.sha256
+          if ($LASTEXITCODE -ne 0) { throw 'Original download failed' }
+      - name: Validate the archive and member without executing the candidate
+        shell: python
+        run: |
+          import hashlib
+          import zipfile
+          from pathlib import Path
+          path = Path("original.zip")
+          with path.open("rb") as stream:
+              archive = hashlib.file_digest(stream, "sha256").hexdigest()
+          if path.stat().st_size != 532820064 or archive != "cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41":
+              raise SystemExit("Archive identity mismatch")
+          with zipfile.ZipFile(path) as bundle, bundle.open("codex.exe") as stream:
+              member = hashlib.file_digest(stream, "sha256").hexdigest()
+          if member != "9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb":
+              raise SystemExit("Member identity mismatch")
+          print(f"ORIGINAL_VERIFIED bytes={path.stat().st_size} zip={archive} exe={member}")
       - name: Retain the identical ZIP inside the transport artifact
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

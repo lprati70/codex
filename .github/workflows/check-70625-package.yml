@@ -1,0 +1,9 @@
+name: Windows Desktop 70625 fourth Stop hook only
+on: workflow_dispatch
+permissions: {}
+jobs:
+  registration:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Manual registration only"

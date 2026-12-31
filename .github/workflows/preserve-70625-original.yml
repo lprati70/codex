@@ -18,6 +18,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          echo "source_run=52790777746 source_artifact=18259241989 retention_days=7"
           gh api repos/lprati70/codex/actions/artifacts/18259241989/zip > original.zip
           echo 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41  original.zip' | sha256sum --check
           test "$(stat --format=%s original.zip)" = 532820064

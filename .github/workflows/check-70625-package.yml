@@ -1,15 +1,18 @@
 name: Windows Desktop 70625 fourth Stop hook only
 on:
-  workflow_dispatch:
+  push:
+    branches: ['verify/windows-70625-residui-20261231-r3']
+    paths: ['verification/Avvio tramite push del quarto hook.txt']
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: fourth-hook-only-70625-r3
+  group: fourth-hook-only-70625-r3-push
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3' && github.run_attempt == 1
+    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3' && github.run_attempt == 1 && github.event_name == 'push'
     runs-on: windows-2025
     timeout-minutes: 180
     defaults:
@@ -38,6 +41,11 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Wait for exclusive assignment before compiling the fourth hook
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & './verification/Controlla il turno Windows assegnato.ps1' -Attendi
       - name: Verify the production source
         run: |
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong workflow revision' }
@@ -1142,8 +1150,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $owner = gh api -H 'Accept: application/vnd.github.raw+json' 'repos/lprati70/codex/contents/verification/Assegnazione%20quarto%20hook.txt?ref=verify%2Fwindows-70625-residui-20261231-r3'
-          if ($LASTEXITCODE -ne 0 -or $owner -cne 'github:fourth-hook-20261231-r3') { throw 'The Windows GUI is not assigned to this workflow' }
+          & './verification/Controlla il turno Windows assegnato.ps1'
       - name: Observe the fourth Stop hook and require four actual acknowledgements
         run: |
           & './verification/Prova quarto hook.ps1'

@@ -1,18 +1,16 @@
 name: Windows Desktop 70625 fourth Stop hook only
 on:
-  push:
-    branches: ['verify/windows-70625-residui-20261231-r3']
-    paths: ['verification/Avvio tramite push del quarto hook.txt']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: fourth-hook-only-70625-r3-push
+  group: fourth-hook-only-70625-r3-registered
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3' && github.run_attempt == 1 && github.event_name == 'push'
+    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 180
     defaults:

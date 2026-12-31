@@ -1,7 +1,8 @@
 name: Isolated graphical Desktop check 70625
 on:
+  workflow_dispatch:
   push:
-    branches: ['verify/windows-70625-mcp-raw']
+    branches: ['verify/windows-70625-residui-20261231-r3']
     paths: ['.github/workflows/check-70625-package.yml']
 permissions:
   actions: read
@@ -10,7 +11,7 @@ jobs:
   verify:
     if: github.repository == 'lprati70/codex'
     runs-on: windows-2025
-    timeout-minutes: 22
+    timeout-minutes: 25
     env:
       ZIP_HASH: 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41'
       BUILD_ID: '52790777746'
@@ -380,12 +381,13 @@ jobs:
           const sub=spawn(cua?process.execPath:repl,cua?[path.join(bin,'node_modules','@oai','cua-repl','bin','cua-repl.mjs')]:[],{env,cwd:wd,stdio:['pipe','pipe','ignore'],windowsHide:true});
           const ops=new Map();
           const report=entry=>fs.appendFileSync(file,JSON.stringify(entry)+'\n');
-          report({init:true});
+          report({init:true,server:name,pid:process.pid,time:Date.now()});
           sub.on('exit',code=>process.exit(code??1));
           sub.stdin.on('error',()=>process.exit(232));
           createInterface({input:process.stdin}).on('line',line=>{
            const p=JSON.parse(line);
            if(p.method==='tools/call'){
+            report({dispatch:true,time:Date.now(),server:name,tool:p.params.name,event:p.params.arguments?.hook_event_name,thread:p.params.arguments?.session_id,turn:p.params.arguments?.turn_id});
             if(p.params.name!=='turn_ended')process.exit(236);
             const a=p.params.arguments;
             ops.set(p.id,{stop:a?.hook_event_name==='Stop',session:a?.session_id,turn:a?.turn_id});
@@ -402,7 +404,7 @@ jobs:
             const shape=Object.keys(r||{}).filter(k=>!['isError','structuredContent','_meta','content'].includes(k)).length;
             const meta=r?._meta||{}, known=Object.keys(meta).filter(k=>['traceparent','tracestate','baggage'].includes(k)).length;
             const identity=ops.get(p.id);
-            const event={...identity,ack,types,shape:Number(Object.keys(r).length===3),known:Number(Object.hasOwn(r,'resultType')),metaSize:Number(r.resultType==='complete')};
+            const event={...identity,server:name,tool:'turn_ended',time:Date.now(),ack,types,shape:Number(Object.keys(r).length===3),known:Number(Object.hasOwn(r,'resultType')),metaSize:Number(r.resultType==='complete')};
             ops.delete(p.id);
             if(cua&&identity.stop&&ack){
              const start=process.hrtime.bigint();
@@ -429,6 +431,7 @@ jobs:
           const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
           if(os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json')||fs.existsSync(path.join(os.homedir(),'.codex','auth.json')))process.exit(215);
           const sample=path.join(os.homedir(),'Dato.txt');
+          const labTracePath='C:\\Collaudo\\lab-mcp.ndjson';
           require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
            const p=JSON.parse(line);
            if(p.id===undefined)return;
@@ -443,6 +446,13 @@ jobs:
              if(!/^LAB_[0-9a-f]{24}$/.test(value))process.exit(234);
              q.result={content:[{type:'text',text:value}],isError:false};
            }else q.error={code:-32601,message:'Unsupported lab method'};
+           // Record protocol metadata only, never the synthetic sample or request payload.
+           if(['initialize','tools/list','tools/call'].includes(p.method)){
+             const event={time:Date.now(),mcp_server:'lab',pid:process.pid,method:p.method,reply:q.error?'error':'ok'};
+             if(p.method==='tools/list')event.tools=(q.result?.tools||[]).map(t=>t.name);
+             if(p.method==='tools/call')event.tool=p.params?.name==='read_sample'?'read_sample':'other';
+             fs.appendFileSync(labTracePath,JSON.stringify(event)+'\n');
+           }
            process.stdout.write(JSON.stringify(q)+'\n');
           });
           '@
@@ -501,6 +511,9 @@ jobs:
                       chunks.push(chunk);
                   }
                   const q = JSON.parse(Buffer.concat(chunks).toString());
+                  const inventory = (q.tools || []).map(t => ({type:t.type,name:t.name,children:(t.tools||[]).map(x=>x.name)}));
+                  const thread = req.headers['session_id'] || req.headers['x-codex-thread-id'] || null;
+                  fs.appendFileSync(tracePath, JSON.stringify({diagnostic:'request received', time:Date.now(), thread, model:q.model, inventory, fields:Object.keys(q), types:(q.input||[]).map(i=>[i.type,i.role]), schema:q.text?.format?.name})+'\n');
                   const messages = (q.input || []).filter(i => i.role === 'user');
                   const user = messages.map(i => JSON.stringify(i.content)).join(' ');
                   const latest = messages.at(-1)?.content;
@@ -518,17 +531,18 @@ jobs:
                       const plain = names.includes('mcp__lab__read_sample');
                       const inventory = (q.tools || []).slice(0,50).map(t=>({type:t.type,name:t.name,children:(t.tools||[]).map(x=>x.name).slice(0,20)}));
                       fs.appendFileSync(tracePath,JSON.stringify({diagnostic:'external tool inventory',advertised:Boolean(ns||plain),inventory})+'\n');
-                      // Reuse the validated CLI probe's qualified MCP call. The native core still enforces admission.
-                      item = {type:'function_call',call_id:'call_desktop_lab_read',...(plain && !ns ? {name:'mcp__lab__read_sample'} : {namespace:ns||'mcp__lab',name:'read_sample'}),arguments:'{}'};
+                      // The prior forced-call result is historical evidence, not proof of announcement.
+                      if (!ns && !plain) throw Error('MCP tool not advertised: lab/read_sample');
+                      item = {type:'function_call',call_id:'call_desktop_lab_read',...(plain && !ns ? {name:'mcp__lab__read_sample'} : {namespace:ns,name:'read_sample'}),arguments:'{}'};
                   } else if (kind === 'external') {
                       valueSeen = (q.input || []).some(x => x.type==='function_call_output' && x.call_id==='call_desktop_lab_read' && JSON.stringify(x.output).includes(labValue));
                       if (!valueSeen) {
                           const matching = (q.input||[]).filter(x=>x.type==='function_call_output'&&x.call_id==='call_desktop_lab_read');
-                          fs.appendFileSync(tracePath,JSON.stringify({diagnostic:'external tool output not matched',outputs:matching.map(x=>JSON.stringify(x.output).slice(0,250))})+'\n');
+                          fs.appendFileSync(tracePath,JSON.stringify({diagnostic:'external tool output not matched',outputs:matching.map(x=>({type:typeof x.output,sampleMatched:JSON.stringify(x.output).includes(labValue)}))})+'\n');
                           throw Error('MCP output missing');
                       }
                   }
-                  fs.appendFileSync(tracePath, JSON.stringify({kind,call:calls[kind],valueSeen,tool:item.type==='function_call',peer:kind==='clean'||kind==='external'?peerIdentity(req.socket.remotePort):null})+'\n');
+                  fs.appendFileSync(tracePath, JSON.stringify({kind,thread,time:Date.now(),call:calls[kind],valueSeen,tool:item.type==='function_call',peer:kind==='clean'||kind==='external'?peerIdentity(req.socket.remotePort):null})+'\n');
                   res.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'close'});
                   for (const event of [
                       {type:'response.created',response:{id:responseID}},
@@ -576,13 +590,22 @@ jobs:
           const {DatabaseSync}=require('node:sqlite');
           if(os.userInfo().username.toLowerCase()!=='runneradmin'||!fs.existsSync('C:\\Collaudo\\runner-70625.json'))process.exit(201);
           const db=new DatabaseSync(path.join(os.homedir(),'.codex','state_5.sqlite'),{readOnly:true});
-          const rows=db.prepare('SELECT id FROM threads WHERE title=?').all(process.argv[2]||'7');db.close();
+          const rows=db.prepare('SELECT id,rollout_path FROM threads WHERE title=?').all(process.argv[2]||'7');db.close();
           if(rows.length!==1)process.exit(202);
           const id=rows[0].id;
           function records(n){const p=path.join(os.homedir(),n+'.ndjson'); if(!fs.existsSync(p))return []; return fs.readFileSync(p,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(x=>x.session===id&&x.stop);}
           const node=records('node_repl'),cua=records('cua_repl'),all=[...node,...cua];
           const exact=all.filter(x=>x.ack).length;
           const same=new Set(all.map(x=>x.turn)).size;
+          const turn=all[0]?.turn;
+          const rollout=rows[0].rollout_path;
+          const completed=turn&&rollout&&fs.existsSync(rollout)&&fs.readFileSync(rollout,'utf8').trim().split('\n').filter(Boolean).some(line=>{
+           try {const r=JSON.parse(line);return r.type==='event_msg'&&['task_complete','turn_complete'].includes(r.payload?.type)&&r.payload.turn_id===turn} catch {return false}
+          });
+          const during=process.argv[2]==='8'?2:1;
+          if(completed && node.length===3 && cua.length===1 && same===1 && exact===4 && cua[0].before===3 && cua[0].bounded===1 && cua[0].during===during) {
+           fs.writeFileSync('C:\\Collaudo\\hook-result.json',JSON.stringify({thread:id,turn,completed,node:3,cua:1,exact,during,before:3,bounded:1}));
+          }
           const fields=[Math.min(node.length,9),Math.min(cua.length,9),Math.min(exact,9),Math.min(same,9),Math.min(cua.filter(x=>x.bounded&&x.before===3).length,9)];
           process.exit(10000000+Number(fields.join('')));
           '@
@@ -971,10 +994,17 @@ jobs:
                       $m = Read-Memory $marker
                       $h = Read-Hooks $marker
                   }
+                  if ($m -and $m.read -eq 1 -and $m.external -eq 2 -and $m.mode -eq 2 -and !$script:announced) {
+                      $externalRequests = @(Get-Content 'C:\Collaudo\desktop-provider.ndjson' | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -eq 'external' })
+                      if (@($externalRequests | Where-Object { $_.peer.candidate -and $_.peer.desktop }).Count -eq 2) {
+                          Write-Host "ANNOUNCED_CALL_RETURN verified_peers=2 mode=polluted"
+                          $script:announced=$true
+                      }
+                  }
                   if ($m -and $m.errors -gt 0) { throw "The synthetic provider reported an error for turn $marker" }
                   Focus-Desktop
                   $visible = @(Get-Elements | Where-Object { $_.Current.Name -match '^\s*15\s*$' }).Count -gt 0
-                  if ($m -and $h -and $m.matches -eq 1 -and $m.mode -eq $expectedMode -and $m.errors -eq 0 -and $h.node -eq 3 -and $h.cua -le 1 -and $h.exact -eq (3+$h.cua) -and $h.turns -eq 1 -and $visible) {
+                  if ($m -and $h -and $m.matches -eq 1 -and $m.mode -eq $expectedMode -and $m.errors -eq 0 -and $h.node -eq 3 -and $h.cua -eq 1 -and $h.exact -eq 4 -and $h.bounded -eq 1 -and (Test-Path 'C:\Collaudo\hook-result.json') -and $h.turns -eq 1 -and $visible) {
                       if ($marker -eq '7' -and ($m.ordinary -ne 1 -or $m.external -ne 0 -or $m.read -ne 0)) { throw 'Ordinary turn was not isolated' }
                       $requiredOrdinary = if ($externalOnly) { 0 } else { 1 }
                       if ($marker -eq '8' -and ($m.ordinary -ne $requiredOrdinary -or $m.external -ne 2 -or $m.read -ne 1)) { throw 'External reading was not verified' }
@@ -1004,6 +1034,8 @@ jobs:
               throw "Graphical turn $marker did not satisfy the assertions"
           }
           
+          $functionalChecksComplete = $false
+          $cleanupComplete = $false
           try {
               # Restrict the test processes to loopback in this disposable VM only.
               $externalInterfaces = @(Get-NetIPInterface -ConnectionState Connected | Where-Object { $_.InterfaceIndex -ne 1 -and $_.InterfaceAlias -notmatch '(?i)loopback' } | Select-Object -ExpandProperty InterfaceAlias -Unique)
@@ -1067,14 +1099,21 @@ jobs:
                   Write-Host "GRAPHICAL_BOTH_PASS ordinary=$($ordinaryAfter | ConvertTo-Json -Compress) external=$($externalAfter | ConvertTo-Json -Compress)"
               }
               Get-Content -LiteralPath 'C:\Collaudo\desktop-provider.ndjson' | Write-Host
+              if (Test-Path -LiteralPath 'C:\Collaudo\lab-mcp.ndjson') {
+                  Get-Content -LiteralPath 'C:\Collaudo\lab-mcp.ndjson' | Write-Host
+              }
+              $functionalChecksComplete = $true
           } catch {
               Write-Host "GUI_FAILURE $($_.Exception.Message)"
               try { Write-Controls 'failure'; Save-WindowImage 'failure' } catch {}
-              foreach ($path in @('C:\Collaudo\desktop-provider.ndjson','C:\Collaudo\provider-error.txt')) {
+              foreach ($path in @('C:\Collaudo\desktop-provider.ndjson','C:\Collaudo\lab-mcp.ndjson','C:\Collaudo\provider-error.txt')) {
                   if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail 15 | Write-Host }
               }
               throw
           } finally {
+              foreach ($file in @('C:\Collaudo\desktop-provider.ndjson','C:\Collaudo\lab-mcp.ndjson','C:\Collaudo\hook-result.json', (Join-Path $env:USERPROFILE 'node_repl.ndjson'), (Join-Path $env:USERPROFILE 'cua_repl.ndjson'))) {
+                  if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $script:evidence }
+              }
               # The runner is destroyed by GitHub at job completion. Stop only the exact test processes first.
               if ($script:window -ne [IntPtr]::Zero) { $windowProcess = Find-DesktopWindow; if ($windowProcess) { [void]$windowProcess.CloseMainWindow() } }
               Start-Sleep -Seconds 2
@@ -1082,8 +1121,17 @@ jobs:
               if ($provider -and !$provider.HasExited) { Stop-Process -Id $provider.Id -ErrorAction SilentlyContinue }
               foreach ($rule in $rules) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
               if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json')) { throw 'Unexpected authentication artifact' }
+              # Fail closed if the existing silent stop/remove operations left test resources behind.
+              $remainingTestRules = @(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $rules -contains $_.DisplayName })
+              $remainingTestProcesses = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq $exe -or $_.ExecutablePath -ieq $runtime -or $_.ExecutablePath -ieq $node })
+              if ($remainingTestRules.Count -ne 0 -or $remainingTestProcesses.Count -ne 0) { throw 'Isolated test cleanup incomplete' }
               Write-Host 'REMOTE_TEST_PROCESSES_STOPPED'
+              $cleanupComplete = $true
           }
+          if (-not $functionalChecksComplete -or -not $cleanupComplete) { throw 'Graphical check did not reach validated completion' }
+          # Native diagnostic exit codes are data; the runner's injected footer must receive true success.
+          Write-Host "GUI_HARNESS_EXIT prior_native_code=$LASTEXITCODE exit=0"
+          exit 0
           '@
           [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
       - name: Install signed Desktop and exercise the real graphical interface
@@ -1098,4 +1146,4 @@ jobs:
           name: graphical-70625-synthetic
           path: ${{ runner.temp }}/70625-gui-evidence
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 7

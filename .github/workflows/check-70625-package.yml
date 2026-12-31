@@ -1,23 +1,127 @@
-name: Isolated graphical Desktop check 70625
+name: Windows Desktop 70625 fourth Stop hook only
 on:
   workflow_dispatch:
-  push:
-    branches: ['verify/windows-70625-residui-20261231-r3']
-    paths: ['.github/workflows/check-70625-package.yml']
 permissions:
-  actions: read
   contents: read
+concurrency:
+  group: fourth-hook-only-70625-r3
+  cancel-in-progress: false
+
 jobs:
-  verify:
-    if: github.repository == 'lprati70/codex'
+  build:
+    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3' && github.run_attempt == 1
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
     env:
-      ZIP_HASH: 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41'
-      BUILD_ID: '52790777746'
-      BUILD_COMMIT: '833e441d6436f3a9b794f7254a85ee027460999b'
-      PROGRAM_HASH: '52a4be3d493b019013afb492861786c2dbd604ed2e32d6585828e3f448c5f7d4'
+      SOURCE_COMMIT: 60f833706f78dd3b923817d27484e6c6b1d79684
+      HOOK_BLOB: 1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: never
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      EXPECTED_TREE: b8b559b25c9b9658593c0d43bc5437b7069981dc
+      PATCH_HASH: bb0a86a795d52fa081bc075c42e1deb6e382af38b5f1b7a67f4679db52fbd039
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      RUST_MIN_STACK: '16777216'
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
     steps:
+      - name: Support long paths on the temporary runner
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the production source
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong workflow revision' }
+          if ((git rev-parse 'HEAD:codex-rs') -ne '2e4e0f0cbcbc30105fc0efd393f8b8940682202c') { throw 'Wrong base source' }
+          $patch = 'verification/70625-raw.patch'
+          if ((Get-FileHash -LiteralPath $patch).Hash -ne $env:PATCH_HASH) { throw 'Wrong patch' }
+          git apply --index --whitespace=error-all $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch did not apply' }
+          $tree = git write-tree
+          $rsTree = git rev-parse "$($tree):codex-rs"
+          if ($rsTree -ne $env:EXPECTED_TREE) { throw "Unexpected source $rsTree" }
+          if ((git rev-parse ':codex-rs/core/src/hook_runtime.rs') -ne $env:HOOK_BLOB) { throw 'Wrong hook source' }
+          $delta = @(git diff --cached --name-only)
+          if ($delta.Count -ne 15) { throw 'Expected exactly 15 changes' }
+          git diff --exit-code --
+          if ($LASTEXITCODE -ne 0) { throw 'Local changes' }
+          "checked_source=$rsTree files=$($delta.Count) patch=$env:PATCH_HASH"
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP ct)" >> $env:GITHUB_ENV
+          "STABLE_GIT_COMMIT=$env:SOURCE_COMMIT" >> $env:GITHUB_ENV
+      - name: Verify the three tracing-only source changes
+        run: |
+          $trace = 'verification/Traccia quarto hook.patch'
+          $digest = (Get-FileHash -LiteralPath $trace).Hash.ToLowerInvariant()
+          if ($digest -cne '5faafc3ac792307284b66f5198e7729f6152587064675fd3c59e87a76eb6b56f') { throw 'Diagnostic diff hash mismatch' }
+          git apply --index --whitespace=error-all $trace
+          if ($LASTEXITCODE -ne 0) { throw 'Diagnostic patch did not apply' }
+          $root = git write-tree
+          $tree = git rev-parse "$($root):codex-rs"
+          if ($tree -cne '5a0bced5ef180703cd2c4f3d1c7300793572c7db') { throw "Wrong diagnostic source tree $tree" }
+          Write-Host "ORIGINAL_RUST_TREE=$env:EXPECTED_TREE DIAGNOSTIC_RUST_TREE=$tree TRACE_PATCH=$digest"
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-msvc-env
+        with:
+          target: ${{ env.TARGET }}
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ env.TARGET }}
+      - name: Align only the version numbers of the 182 local packages with the tag
+        working-directory: codex-rs
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, tomllib
+          p = Path("Cargo.lock")
+          data = p.read_bytes()
+          assert hashlib.sha256(data).hexdigest() == "169a68a2814a9c7a7c19991fc332e6d9aecb7bcaf1ebfe19eb201b1506940c62"
+          version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
+          assert version == "0.180.0-alpha.5.1"
+          old = tomllib.loads(data.decode())["package"]
+          assert sum("source" not in p for p in old) == 182
+          assert sum("source" in p for p in old) == 1350
+          expected = [dict(p, version=version) if "source" not in p else p for p in old]
+          updated = data.replace(b'version = "0.0.0"', b'version = "' + version.encode() + b'"')
+          assert tomllib.loads(updated.decode())["package"] == expected
+          assert hashlib.sha256(updated).hexdigest() == "865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
+          p.write_bytes(updated)
+          print("checked_lock=" + hashlib.sha256(p.read_bytes()).hexdigest() + " internal=182 external_unchanged=1350")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Lock mismatch' }
+          git add -- Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Lock staging failed' }
+      - name: Compile the diagnostic CLI from the public pinned source on this runner
+        working-directory: codex-rs
+        run: |
+          $rust = rustc --version --verbose
+          if ($LASTEXITCODE -ne 0 -or $rust -notcontains 'release: 1.99.1' -or $rust -notcontains "host: $env:TARGET") { throw 'Unexpected compiler' }
+          $rust
+          cargo build --locked --target $env:TARGET -p codex-cli --bin codex --config 'profile.dev.package.codex-core.debug=2' --config 'profile.dev.package.codex-protocol.debug=2' --config 'profile.dev.package.codex-cli.debug=2'
+          if ($LASTEXITCODE -ne 0) { throw 'Diagnostic compilation failed' }
+          $bin = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/debug/codex.exe"
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'test-cli')
+          Copy-Item -LiteralPath $bin -Destination $out.FullName
+          $proof = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP '70625-report')
+          $id = [ordered]@{
+            workflow=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; compiler=$rust; platform=$env:TARGET
+            base=$env:SOURCE_COMMIT; candidateTree=$env:EXPECTED_TREE; diagnosticTree='5a0bced5ef180703cd2c4f3d1c7300793572c7db'
+            originalExeSha256='9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb'
+            diagnosticExeSha256=(Get-FileHash -LiteralPath $bin).Hash.ToLowerInvariant(); diagnosticExeBytes=(Get-Item $bin).Length
+            tracePatch='5faafc3ac792307284b66f5198e7729f6152587064675fd3c59e87a76eb6b56f'; lock=(Get-FileHash -LiteralPath 'Cargo.lock').Hash.ToLowerInvariant()
+          }
+          $id | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof.FullName 'Identità della build.json') -Encoding utf8
+          $id | ConvertTo-Json | Out-Host
       - name: Confirm a fresh interactive Windows development VM
         shell: powershell
         run: |
@@ -31,110 +135,6 @@ jobs:
           if ((Test-Path -LiteralPath 'C:\Collaudo') -or (Test-Path -LiteralPath 'C:\Prova') -or (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.codex'))) { throw 'Expected fresh test directories' }
           New-Item -ItemType Directory -Path 'C:\Collaudo','C:\Prova' | Out-Null
           @{repository=$env:GITHUB_REPOSITORY;run=$env:GITHUB_RUN_ID;env=$env:RUNNER_ENVIRONMENT} | ConvertTo-Json -Compress | Set-Content -LiteralPath 'C:\Collaudo\runner-70625.json' -Encoding UTF8
-      - name: Preserve source bytes on the disposable runner
-        run: git config --global core.autocrlf false
-      - name: Fetch the independent technical check only
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          sparse-checkout: verification
-          persist-credentials: false
-      - name: Retrieve the exact artifact into an empty directory
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'test-cli') | Out-Null
-          $path = Join-Path $env:RUNNER_TEMP 'test-cli/bundle.zip'
-          gh api repos/lprati70/codex/actions/artifacts/18259241989/zip > $path
-          if ($LASTEXITCODE -ne 0) { throw 'Archive download failed' }
-          if ((Get-FileHash -LiteralPath $path).Hash -ne $env:ZIP_HASH) { throw 'Wrong artifact' }
-          $program = Join-Path $env:GITHUB_WORKSPACE 'verification/session_probe.py'
-          if ((Get-FileHash -LiteralPath $program).Hash -ne $env:PROGRAM_HASH) { throw 'Unexpected probe' }
-      - name: Verify the entire package before starting any executable
-        working-directory: ${{ runner.temp }}/test-cli
-        shell: python
-        run: |
-          if not __debug__: raise RuntimeError("Assertions disabled")
-          from pathlib import Path
-          import hashlib, json, os, struct, uuid, zipfile, re
-          def require(ok, label):
-              if not ok:
-                  raise RuntimeError(label)
-          def digest(stream):
-              return hashlib.file_digest(stream, "sha256").hexdigest()
-          bundle=Path("bundle.zip")
-          with bundle.open("rb") as stream:
-              require(digest(stream)==os.environ["ZIP_HASH"], "Unexpected archive SHA-256")
-          print("verified_zip", os.environ["ZIP_HASH"])
-          bins={"codex","codex-code-mode-host","codex-exec-server","codex-responses-api-proxy","codex-windows-sandbox-setup","codex-windows-sandbox-service","codex-command-runner","codex-app-server"}
-          expected={name+".exe" for name in bins}|{"codex.pdb","LICENSE","NOTICE"}
-          with zipfile.ZipFile(bundle) as z:
-              require(len(z.infolist())==12 and set(z.namelist())==expected|{"manifest.json"}, "Unexpected members")
-              require(sum(i.file_size for i in z.infolist())<8*1024**3 and z.getinfo("manifest.json").file_size<100000, "Size cap")
-              m=json.loads(z.read("manifest.json").decode("utf-8-sig"))
-              assert m["base"]=="60f833706f78dd3b923817d27484e6c6b1d79684"
-              assert m["patchSha256"].lower()=="bb0a86a795d52fa081bc075c42e1deb6e382af38b5f1b7a67f4679db52fbd039"
-              assert m["patchedRustTree"]=="b8b559b25c9b9658593c0d43bc5437b7069981dc"
-              assert m["normalizedLockSha256"].lower()=="865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
-              assert m["hookBlob"]=="1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2"
-              assert m["workflowCommit"]==os.environ["BUILD_COMMIT"] and str(m["run"])==os.environ["BUILD_ID"]
-              assert m["version"]=="codex-cli 0.180.0-alpha.5.1" and m["target"]=="x86_64-pc-windows-msvc"
-              assert len(m["files"])==11 and {x["name"] for x in m["files"]}==expected
-              for x in m["files"]:
-                  n=x["name"]
-                  assert z.getinfo(n).file_size==x["bytes"]
-                  with z.open(n) as stream:
-                      require(digest(stream)==x["sha256"].lower(), "Member integrity")
-                  print("checked",n,x["bytes"],x["sha256"])
-              for n in sorted(expected):
-                  z.extract(n)
-          print("checked_manifest",m["version"],"native_binaries",len(bins))
-          def fields(data,at,fmt):
-              return struct.unpack_from("<"+fmt,data,at)
-          def pe():
-              with open("codex.exe","rb") as f:
-                  h=f.read(16384)
-                  pos,=fields(h,60,"I")
-                  assert h[pos:pos+4]==b"PE\0\0"
-                  machine,n=fields(h,pos+4,"HH")
-                  assert machine==0x8664 and fields(h,pos+24,"H")== (523,)
-                  sections=pos+24+fields(h,pos+20,"H")[0]
-                  rva,size=fields(h,pos+24+112+6*8,"II")
-                  for i in range(n):
-                      start,length,raw=fields(h,sections+40*i+12,"III")
-                      if start<=rva and rva+size<=start+length:
-                          f.seek(raw+rva-start)
-                          debug=f.read(size)
-                          for k in range(0,size,28):
-                              typ,nb,_,ptr=fields(debug,k+12,"4I")
-                              if typ==2 and nb>=24:
-                                  f.seek(ptr)
-                                  x=f.read(24)
-                                  if x[:4]==b"RSDS":
-                                      return fields(x,4,"16sI")
-              raise ValueError("No x64 CodeView record")
-          def pdb():
-              with open("codex.pdb","rb") as f:
-                  h=f.read(56)
-                  assert h[:32]==b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
-                  bs,_,blocks,size,_,addr=fields(h,32,"6I")
-                  assert bs in (512,1024,2048,4096,8192,16384,32768)
-                  def block(i):
-                      assert i<blocks
-                      f.seek(i*bs)
-                      return f.read(bs)
-                  def count(n):
-                      return (n+bs-1)//bs
-                  indices=fields(block(addr),0,str(count(size))+"I")
-                  table=b"".join(block(i) for i in indices)[:size]
-                  n,zero,one=fields(table,0,"III")
-                  assert n>=2 and 28<=one<0xffffffff
-                  offset=4*(1+n+(0 if zero==0xffffffff else count(zero)))
-                  info=block(fields(table,offset,"I")[0])
-                  return info[12:28],fields(info,8,"I")[0]
-          guid,age=pe()
-          assert guid!=bytes(16) and (guid,age)==pdb()
-          print("EXE and PDB match",uuid.UUID(bytes_le=guid),"Age",age)
       - name: Download the exact official signed media
         shell: pwsh
         run: |
@@ -1134,16 +1134,24 @@ jobs:
           exit 0
           '@
           [IO.File]::AppendAllText('C:\Prova\Runner grafico.ps1', $part.Replace("`r`n", "`n") + [char]10, [Text.UTF8Encoding]::new($false))
-      - name: Install signed Desktop and exercise the real graphical interface
-        shell: powershell
+      - name: Configure only the ordinary graphical turn for the open Stop hook
         run: |
-          $env:GUI_TEST_CASE = 'external'
-          & 'C:\Prova\Runner grafico.ps1'
-      - name: Preserve synthetic window images briefly for verification
+          python 'verification/Adatta quarto hook.py' --directory 'C:\Prova' --candidate (Join-Path $env:RUNNER_TEMP 'test-cli\codex.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare fourth-hook fixture' }
+      - name: Verify exclusive assignment before starting the graphical turn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $owner = gh api -H 'Accept: application/vnd.github.raw+json' 'repos/lprati70/codex/contents/verification/Assegnazione%20quarto%20hook.txt?ref=verify%2Fwindows-70625-residui-20261231-r3'
+          if ($LASTEXITCODE -ne 0 -or $owner -cne 'github:fourth-hook-20261231-r3') { throw 'The Windows GUI is not assigned to this workflow' }
+      - name: Observe the fourth Stop hook and require four actual acknowledgements
+        run: |
+          & './verification/Prova quarto hook.ps1'
+      - name: Retain the synthetic evidence and the build identity
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: graphical-70625-synthetic
-          path: ${{ runner.temp }}/70625-gui-evidence
-          if-no-files-found: ignore
+          name: fourth-hook-70625-evidence
+          path: ${{ runner.temp }}/70625-report
+          if-no-files-found: warn
           retention-days: 7

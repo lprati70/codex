@@ -1,0 +1,89 @@
+diff --git a/codex-rs/core/src/session/plugin_selection.rs b/codex-rs/core/src/session/plugin_selection.rs
+--- a/codex-rs/core/src/session/plugin_selection.rs
++++ b/codex-rs/core/src/session/plugin_selection.rs
+@@ -22,6 +22,19 @@
+             .plugins_for_config(&config.plugins_config_input())
+             .await
+             .without_plugins(&turn_context.disabled_plugin_ids);
++        let cua_plugin = "unified-computer-use@openai-bundled";
++        let selected_source = plugin_outcome
++            .iter_effective_plugin_hook_sources()
++            .any(|source| source.plugin_id.as_key() == cua_plugin);
++        let explicitly_disabled = turn_context.disabled_plugin_ids.iter().any(|id| id == cua_plugin);
++        tracing::warn!(
++            target: "hook70625",
++            thread = %self.thread_id(),
++            turn = %turn_context.sub_id,
++            selected_source,
++            explicitly_disabled,
++            "H70625 selection"
++        );
+         // Cache changes from another process do not notify this session's hook runtime.
+         if !self.hooks().matches_plugin_hooks(
+             plugin_outcome.iter_effective_plugin_hook_sources(),
+diff --git a/codex-rs/codex-mcp/src/runtime.rs b/codex-rs/codex-mcp/src/runtime.rs
+--- a/codex-rs/codex-mcp/src/runtime.rs
++++ b/codex-rs/codex-mcp/src/runtime.rs
+@@ -1051,14 +1051,30 @@
+         requested_timeout: Option<Duration>,
+         startup: McpToolStartup,
+     ) -> anyhow::Result<McpToolCallResult> {
++        let trace_cleanup = |phase: &str| {
++            if server == "cua_repl" && tool == "turn_ended" {
++                let field = |key| arguments.as_ref().and_then(|a| a.get(key)).and_then(|v| v.as_str()).unwrap_or("");
++                tracing::warn!(
++                    target: "hook70625",
++                    thread = field("session_id"),
++                    turn = field("turn_id"),
++                    event = field("hook_event_name"),
++                    phase,
++                    "H70625 runtime"
++                );
++            }
++        };
++        trace_cleanup("resolve");
+         let current = self.current.load_full();
+         let server_key =
+             current
+                 .connections
+-                .resolve_tool_call_server(server, tool, environment_id)?;
++                .resolve_tool_call_server(server, tool, environment_id)
++                .inspect_err(|_| trace_cleanup("resolution_failed"))?;
+         if startup == McpToolStartup::SkipDormantReplCleanup
+             && current.connections.is_dormant_private_stdio(server_key)
+         {
++            trace_cleanup("skip_dormant_private_stdio");
+             return Ok(McpToolCallResult {
+                 result: CallToolResult {
+                     content: Vec::new(),
+@@ -1069,6 +1085,7 @@
+                 source_tool_namespace: None,
+             });
+         }
++        trace_cleanup("await_connection");
+         let attribution = if current
+             .connections
+             .wait_for_server_startup(server_key)
+@@ -1099,6 +1116,7 @@
+                     Some((cached.catalog_revisions.clone(), cached.binding.upgrade()?))
+                 })
+         };
++        trace_cleanup("dispatch");
+         let result = current
+             .connections
+             .call_tool(
+diff --git a/codex-rs/hooks/src/engine/discovery.rs b/codex-rs/hooks/src/engine/discovery.rs
+--- a/codex-rs/hooks/src/engine/discovery.rs
++++ b/codex-rs/hooks/src/engine/discovery.rs
+@@ -1003,6 +1003,11 @@
+                         HookTrustStatus::Managed | HookTrustStatus::Trusted
+                     ))
+             {
++                if event_name == HookEventName::Stop
++                    && source.plugin_id.as_deref() == Some("unified-computer-use@openai-bundled")
++                {
++                    tracing::warn!(target: "hook70625", builtin, "H70625 registered CUA Stop");
++                }
+                 handlers.push(ConfiguredHandler {
+                     builtin,
+                     plugin_trust,

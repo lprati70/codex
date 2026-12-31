@@ -270,7 +270,7 @@ class Session:
         require(cfg["features"]["memories"] is True and all(mem[k] is True for k in (
             "generate_memories", "use_memories", "disable_on_external_context")), "memory_options")
 
-    def run(self, external):
+    def run(self, external, prompt=None):
         result = self.call("thread/start", cwd=self.cwd, ephemeral=False,
                            sandbox="read-only", approvalPolicy="never")
         require(result["modelProvider"] == "isolated" and result["sandbox"]["type"] == "readOnly"
@@ -293,7 +293,7 @@ class Session:
                 raise Check("lab_not_connected")
         self.server.active = "external" if external else "clean"
         self.server.tid = tid
-        prompt = "Read the lab sample once." if external else "7 + 8? Only digits. No tools."
+        prompt = prompt or ("Read the lab sample once." if external else "7 + 8? Only digits. No tools.")
         turn = self.call("turn/start", threadId=tid, input=[{"type": "text", "text": prompt}])["turn"]["id"]
         end = time.monotonic() + 75
         items = []

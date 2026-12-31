@@ -1,169 +1,70 @@
-name: Windows x64 MCP transport and SQLite fixtures for 70625
+name: Phase one memory eligibility on the original Windows candidate
 on:
-  push:
-    branches: ['verify/windows-70625-mcp-raw']
-    paths: ['.github/workflows/test-70625-mcp-raw.yml']
+  workflow_dispatch:
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  integration:
-    if: github.repository == 'lprati70/codex'
+  extraction:
+    if: github.repository == 'lprati70/codex' && github.ref == 'refs/heads/verify/windows-70625-residui-20261231-r3'
     runs-on: windows-2025
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      SOURCE_COMMIT: 60f833706f78dd3b923817d27484e6c6b1d79684
-      HOOK_BLOB: 1255398cbbbd06e7f4bdbc66ca8e42b3a0663ed2
-      TARGET: x86_64-pc-windows-msvc
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      EXPECTED_TREE: b8b559b25c9b9658593c0d43bc5437b7069981dc
-      PATCH_HASH: bb0a86a795d52fa081bc075c42e1deb6e382af38b5f1b7a67f4679db52fbd039
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_TERM_COLOR: never
-      RUST_MIN_STACK: '16777216'
-      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    timeout-minutes: 18
     steps:
-      - name: Support long paths on the temporary runner
+      - name: Acquire the verified input
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config --global core.longpaths true
-          git config --global core.autocrlf false
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:USERNAME -ine 'runneradmin') { throw 'Disposable runner required' }
+          if (Test-Path (Join-Path $env:USERPROFILE '.codex')) { throw 'Unexpected profile' }
+          $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP '70625memory')
+          $zip = Join-Path $dir 'original.zip'
+          gh api repos/lprati70/codex/actions/artifacts/18259241989/zip > $zip
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $zip).Hash -ine 'cc788a6e2f708fbc61a19ea579e80a6e3bc6793ec0bdf32699ef8c6e82483a41') { throw 'Archive identity' }
+          python -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); z.extract('codex.exe',sys.argv[2])" $zip $dir.FullName
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash (Join-Path $dir 'codex.exe')).Hash -ine '9dc293b05a7dc1ecb710b6c9eef7fea4e16996daa6acd23f4be3092a22c897eb') { throw 'Member identity' }
+          Write-Host "ORIGINAL_VERIFIED bytes=$((Get-Item $zip).Length) member=codex.exe"
+      - name: Preserve the original ZIP as a single member
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: original-70625-verified
+          path: ${{ runner.temp }}/70625memory/original.zip
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          fetch-depth: 2
+          sparse-checkout: verification
           persist-credentials: false
-      - name: Verify the production source
+      - name: Run extraction and examine candidate-owned jobs and outputs
+        shell: pwsh
+        env:
+          MEMORY_EVIDENCE: ${{ runner.temp }}/70625memory/Proof.ndjson
         run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong workflow revision' }
-          if ((git rev-parse 'HEAD:codex-rs') -ne '2e4e0f0cbcbc30105fc0efd393f8b8940682202c') { throw 'Wrong base source' }
-          $patch = 'verification/70625-raw.patch'
-          if ((Get-FileHash -LiteralPath $patch).Hash -ne $env:PATCH_HASH) { throw 'Wrong patch' }
-          git apply --index --whitespace=error-all $patch
-          if ($LASTEXITCODE -ne 0) { throw 'Patch did not apply' }
-          $tree = git write-tree
-          $rsTree = git rev-parse "$($tree):codex-rs"
-          if ($rsTree -ne $env:EXPECTED_TREE) { throw "Unexpected source $rsTree" }
-          if ((git rev-parse ':codex-rs/core/src/hook_runtime.rs') -ne $env:HOOK_BLOB) { throw 'Wrong hook source' }
-          $delta = @(git diff --cached --name-only)
-          if ($delta.Count -ne 15) { throw 'Expected exactly 15 changes' }
-          git diff --exit-code --
-          if ($LASTEXITCODE -ne 0) { throw 'Local changes' }
-          "checked_source=$rsTree files=$($delta.Count) patch=$env:PATCH_HASH"
-          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP ct)" >> $env:GITHUB_ENV
-          "STABLE_GIT_COMMIT=$env:SOURCE_COMMIT" >> $env:GITHUB_ENV
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: ./.github/actions/setup-msvc-env
-        with:
-          target: ${{ env.TARGET }}
-      - uses: ./.github/actions/setup-rusty-v8
-        with:
-          target: ${{ env.TARGET }}
-      - name: Align only the version numbers of the 182 local packages with the tag
-        working-directory: codex-rs
-        run: |
-          @'
-          from pathlib import Path
-          import hashlib, tomllib
-          p = Path("Cargo.lock")
-          data = p.read_bytes()
-          assert hashlib.sha256(data).hexdigest() == "169a68a2814a9c7a7c19991fc332e6d9aecb7bcaf1ebfe19eb201b1506940c62"
-          version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["workspace"]["package"]["version"]
-          assert version == "0.180.0-alpha.5.1"
-          old = tomllib.loads(data.decode())["package"]
-          assert sum("source" not in p for p in old) == 182
-          assert sum("source" in p for p in old) == 1350
-          expected = [dict(p, version=version) if "source" not in p else p for p in old]
-          updated = data.replace(b'version = "0.0.0"', b'version = "' + version.encode() + b'"')
-          assert tomllib.loads(updated.decode())["package"] == expected
-          assert hashlib.sha256(updated).hexdigest() == "865d4ab1e6c256759c66296455a975c7f22c86dfba7864bdda449fd07f762973"
-          p.write_bytes(updated)
-          print("checked_lock=" + hashlib.sha256(p.read_bytes()).hexdigest() + " internal=182 external_unchanged=1350")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Lock mismatch' }
-          git add -- Cargo.lock
-          if ($LASTEXITCODE -ne 0) { throw 'Lock staging failed' }
-      - name: Stage synthetic fixtures in the separate test job only
-        run: |
-          $p = 'verification/70625-fixtures.patch'
-          if ((Get-FileHash -LiteralPath $p).Hash -ne '16A33BA559FAE1C70FB3937249691C0446B475ACFB942689119F411F3871DB6A') { throw 'Test patch' }
-          git apply --whitespace=error-all $p
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture did not apply' }
-          $paths = @(git diff --name-only)
-          if ($paths.Count -ne 6) { throw 'Unexpected changes' }
-          foreach ($file in @('codex-rs/hooks/src/events/stop.rs','codex-rs/hooks/src/events/interrupt_tests.rs','codex-rs/codex-mcp/src/binding_tests.rs','codex-rs/core/tests/suite/hooks_mcp.rs','codex-rs/core/tests/suite/mod.rs','codex-rs/rmcp-client/src/bin/test_stdio_server.rs')) {
-            if ($file -notin $paths) { throw 'Unexpected test file' }
-          }
-      - name: Compile the test MCP server without credentials
-        id: server
-        working-directory: codex-rs
-        run: cargo build --locked -p codex-rmcp-client --bin test_stdio_server
-      - name: Verify native transport and SQLite state using synthetic plugins
-        working-directory: codex-rs
-        timeout-minutes: 45
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $cases = @(
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_ack'; proof = 'synthetic_four mode=ack hooks=12 calls=3+1 sqlite=enabled' },
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_near'; proof = 'synthetic_four mode=near hooks=12 calls=3+1 sqlite=polluted' },
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_clean'; proof = 'synthetic_four mode=clean hooks=12 calls=3+1 sqlite=enabled' },
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_external'; proof = 'synthetic_four mode=external hooks=12 calls=3+1 sqlite=polluted' },
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_structured'; proof = 'synthetic_four mode=structured hooks=12 calls=3+1 sqlite=polluted' },
-            @{ name = 'suite::hooks_mcp::four_synthetic_plugins_whitespace'; proof = 'synthetic_four mode=whitespace hooks=12 calls=3+1 sqlite=polluted' },
-            @{ name = 'suite::hooks_mcp::bundled_cleanup_hook_preserves_thread_memory_mode'; proof = 'verified_bundled_cleanup_calls=1 memory_mode=enabled' },
-            @{ name = 'suite::hooks_mcp::mcp_tool_hook_marks_thread_memory_mode_polluted_when_configured'; proof = 'verified_external_context_memory_mode=polluted' }
-          )
-          cargo test --locked -p codex-core --test all --no-run
-          if ($LASTEXITCODE -ne 0) { throw 'Integration test compile failed' }
-          $failures = @()
-          foreach ($case in $cases) {
-            $testName = $case.name
-            Write-Output "Running $testName with a 120 second hard limit"
-            $outPath = Join-Path $env:RUNNER_TEMP 'result-out.txt'
-            $errPath = Join-Path $env:RUNNER_TEMP 'result-err.txt'
-            $p = Start-Process -FilePath 'cargo.exe' -ArgumentList @('test','--locked','-p','codex-core','--test','all',$testName,'--','--exact','--nocapture') -WindowStyle Hidden -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
-            if (!$p.WaitForExit(120000)) {
-              $p.Kill($true)
-              $p.WaitForExit()
-              $failures += "Timeout: $testName"
-              continue
+          $bin = Join-Path $env:RUNNER_TEMP '70625memory/codex.exe'
+          $python = (Get-Command python.exe).Source
+          $interfaces = @(Get-NetIPInterface -ConnectionState Connected | Where-Object { $_.InterfaceIndex -ne 1 -and $_.InterfaceAlias -notmatch 'loopback' } | Select-Object -ExpandProperty InterfaceAlias -Unique)
+          if (!$interfaces.Count) { throw 'No interface to isolate' }
+          $rules = @()
+          try {
+            foreach ($exe in @($bin,$python)) {
+              $rule = New-NetFirewallRule -DisplayName ('70625-memory-' + [guid]::NewGuid()) -Action Block -Direction Outbound -Program $exe -InterfaceAlias $interfaces -Profile Any
+              $rules += $rule.Name
             }
-            $p.WaitForExit()
-            $testExit = $p.ExitCode
-            $logText = [IO.File]::ReadAllText($outPath) + [Environment]::NewLine + [IO.File]::ReadAllText($errPath)
-            Write-Output $logText
-            if ($testExit -ne 0) {
-              $failures += "Integration test failed: $testName (exit $testExit)"
-            } elseif (-not $logText.Contains('test result: ok. 1 passed; 0 failed; 0 ignored;')) {
-              $failures += "Expected one executed and passing integration test: $testName"
-            } elseif (-not $logText.Contains($case.proof)) {
-              $failures += "Missing proof that the SQLite assertion actually ran: $testName"
-            }
+            & $python -I 'verification/Memory extraction.py' $bin
+            if ($LASTEXITCODE -ne 0) { throw "Extractor probe exit $LASTEXITCODE" }
+          } finally {
+            foreach ($name in $rules) { Remove-NetFirewallRule -Name $name -ErrorAction Stop }
+            if (@(Get-NetFirewallRule | Where-Object { $rules -contains $_.Name }).Count) { throw 'Residual test rules' }
+            $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq $bin -or ($_.ExecutablePath -ieq $python -and $_.CommandLine -match 'session_probe.py.*--mcp|Memory extraction.py') })
+            if ($left.Count) { throw 'Residual test processes' }
+            Write-Host 'MEMORY_PROCESS_RULE_CLEANUP_PASS'
           }
-          if ($failures.Count -gt 0) {
-            throw ($failures -join [Environment]::NewLine)
-          }
-      - name: Verify bundled hook policy and dormant server handling
-        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
-        working-directory: codex-rs
-        run: |
-          $groups = @(
-            @{ crate = 'codex-hooks'; pattern = 'bundled_ack'; names = @('bundled_ack_parser_interrupt','bundled_ack_parser_stop_and_subagent') },
-            @{ crate = 'codex-mcp'; pattern = 'bundled_ack'; names = @('bundled_ack_roundtrips_through_rmcp') },
-            @{ crate = 'codex-hooks'; pattern = 'bundled_cleanup'; names = @('bundled_cleanup_hooks_are_trusted_without_saved_hashes','bundled_cleanup_trust_does_not_extend_to_other_handlers','bundled_cleanup_trust_requires_matching_plugin_server_and_event') },
-            @{ crate = 'codex-mcp'; pattern = 'cleanup_skips_only_an_unrequested_private_local_stdio_connection'; names = @('cleanup_skips_only_an_unrequested_private_local_stdio_connection') }
-          )
-          foreach ($group in $groups) {
-            cargo test --locked -p $group.crate --lib $group.pattern -- --test-threads=1 2>&1 | Tee-Object -Variable lines | Write-Output
-            if ($LASTEXITCODE -ne 0) { throw "Test failure in $($group.crate)" }
-            $log = $lines | Out-String -Width 4096
-            foreach ($needle in $group.names) {
-              if (!$log.Contains("::$needle ... ok")) { throw "Test did not execute $needle" }
-            }
-          }
+      - name: Preserve synthetic extractor evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: memory-70625-evidence
+          path: ${{ runner.temp }}/70625memory/Proof.ndjson
+          retention-days: 7
+          if-no-files-found: warn
